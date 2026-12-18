@@ -19,9 +19,9 @@ export class FakeGoggles implements Device {
   readonly runconModes: string[] = [];
   constructor(readonly root: string) {}
 
-  /** /vendor/x, /data/x, /system/x → <root>/vendor/x … (not /proc, /sys, /dev). */
+  /** /vendor/x, /data/x, /system/x, /blackbox/x → <root>/vendor/x … (not /proc, /sys, /dev). */
   map(cmd: string): string {
-    return cmd.replace(/(^|[\s'"=(;])\/(vendor|data|system)(?=[/\s'";)]|$)/g, `$1${this.root}/$2`);
+    return cmd.replace(/(^|[\s'"=(;])\/(vendor|data|system|blackbox)(?=[/\s'";)]|$)/g, `$1${this.root}/$2`);
   }
 
   async sh(cmd: string): Promise<ShellResult> {

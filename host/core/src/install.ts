@@ -43,6 +43,40 @@ export interface InstallOpts {
    *  ADB connection; `reconnect` opens a new one in the new mode, `reconnected` hands it to the
    *  caller, who keeps using it. Without this the USB mode comes with a boot start only. */
   usbSwitch?: { reconnect: () => Promise<Device>; release?: () => Promise<void>; reconnected?: (d: Device) => void };
+  /** install on a battery below BATTERY_MIN_PERCENT that is not charging (`tg install --ignore-battery`) */
+  ignoreBattery?: boolean;
+}
+
+/** Below this a real install, update or downgrade does not start unless the goggles charge: a power
+ *  cut while /vendor is written is the one way an install can leave them unable to boot
+ *  (docs/safety.md), and the battery is what cuts it in the field. */
+export const BATTERY_MIN_PERCENT = 20;
+
+export interface Battery { soc: number; charging: boolean }
+
+/** The goggles' own battery from the pack's MCU report, the line dji_sys logs about every two
+ *  seconds ("... real_soc:97,bat_on_charge:1,..."), as tgd's status reads it; null without one.
+ *  Read here too because a first install has no tgd to ask. */
+export async function readBattery(dev: Device): Promise<Battery | null> {
+  const r = await dev.sh(`tail -c 65536 ${shq(device.paths.blackbox_log)} 2>/dev/null | grep 'real_soc:' | tail -n 1`);
+  return parseBattery(r.out);
+}
+
+/** The last report in a piece of that log (tgd.c `battery_read`). */
+export function parseBattery(log: string): Battery | null {
+  const at = log.lastIndexOf("real_soc:");
+  if (at < 0) return null;
+  const m = /^real_soc:(\d+)/.exec(log.slice(at));
+  if (!m) return null;
+  const c = /bat_on_charge:(\d+)/.exec(log.slice(at));
+  return { soc: Number(m[1]), charging: !!c && c[1] !== "0" };
+}
+
+/** Why a /vendor write should not start now, or null. An unknown battery does not stop it. */
+export function batteryRefusal(b: Battery | null, what: string): string | null {
+  if (!b || b.charging || b.soc >= BATTERY_MIN_PERCENT) return null;
+  return `the goggles' battery is at ${b.soc} % and not charging: charge it to ${BATTERY_MIN_PERCENT} % or plug it in before ${what} ` +
+    "(the goggles switching off while /vendor is written is the one way this can leave them unable to boot)";
 }
 
 /** How the host runs sessions, the same in `tg` and the web app: as at boot (the stock UI's
@@ -190,6 +224,13 @@ export async function install(dev: Device, bundle: Bundle, sel: Selection, opts:
   // natartos never starts by itself (no init script); a running one was started from a shell
   if (legacy?.running) throw new Error("natartos is running on the goggles; restart them, then try again");
   const before = await status(dev);
+  // a RAM try writes no /vendor; a real install does, from the natartos removal on
+  if (!ram) {
+    const battery = before?.battery !== undefined ? before.battery : await readBattery(dev);
+    const why = batteryRefusal(battery ?? null, "installing");
+    if (why && !opts.ignoreBattery) throw new Error(why);
+    if (why) log(`warning: ${why}; installing anyway (ignoreBattery)`);
+  }
 
   opts.step?.("prepare");
   // a real install replaces natartos; a RAM try leaves /vendor alone (inactive files are harmless)
@@ -335,6 +376,9 @@ const LOCAL_TMP = "/data/local/tmp";
 /** `left` counts versions still in use, kept on /vendor; null means unknown. */
 export async function uninstall(dev: Device, purge: boolean, log: (s: string) => void): Promise<{ left: number | null }> {
   requirePermissive(dev);
+  // the way back to stock is never refused, but a low battery is worth a word before /vendor is written
+  const low = batteryRefusal(await readBattery(dev).catch(() => null), "uninstalling");
+  if (low) log(`warning: ${low}`);
   const args = `uninstall${purge ? " --purge" : ""}`;
   const removing = () => log(purge ? "removing tinkerglass, its settings and data…" : "removing tinkerglass (settings and data are kept)…");
   let r: Record<string, unknown>, left: number | null;

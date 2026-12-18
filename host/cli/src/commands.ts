@@ -241,6 +241,7 @@ async function marketplaceCmd(a: Args, out: Out, apply: boolean): Promise<number
         bootStart: bootStart && !temporary,
       }, {
         firmware, target: temporary ? "ram" : "vendor", log: progress(a, out), client: `tg marketplace ${platform.meta.version}`,
+        ignoreBattery: a.flags.has("ignore-battery"),
         preflight: async () => {
           if (JSON.stringify(snapshot) !== JSON.stringify(await readInstalledMods(dev)))
             throw new Error("installed set changed before installation");
@@ -269,7 +270,7 @@ register(`${MOD}plan`, {
 
 register(`${MOD}apply`, {
   summary: "install a marketplace mod set: shows the plan and asks first (--yes: no question; --confirm=<hash>: install exactly the plan mod plan showed)",
-  usage: "tg mod apply --bundle=<core-only zip> [repository URL or mod ZIP ... | --updates] [--id=<id> --tag=<tag> --sha256=<digest>] [--remove=<id,...>] [--temporary] [--mod-proxy=<url>] [--allow-untrusted] [--yes | --confirm=<confirmation>] [--serial=S]",
+  usage: "tg mod apply --bundle=<core-only zip> [repository URL or mod ZIP ... | --updates] [--id=<id> --tag=<tag> --sha256=<digest>] [--remove=<id,...>] [--temporary] [--mod-proxy=<url>] [--allow-untrusted] [--ignore-battery] [--yes | --confirm=<confirmation>] [--serial=S]",
   run: (a, out) => marketplaceCmd(a, out, true),
 });
 
@@ -473,6 +474,7 @@ async function installCmd(a: Args, out: Out, target: "vendor" | "ram"): Promise<
   const res = await install(dev, bundle, { mods, bootStart: a.flags.has("boot-start") || keep }, {
     firmware: fw, target, log: progress(a, out), client: `tg ${bundle.meta.version}${pr ? ` PR #${pr}` : ""}`,
     replaceNatartos: a.flags.has("replace-natartos"),
+    ignoreBattery: a.flags.has("ignore-battery"),
     preflight: async () => {
       if (JSON.stringify(installedSnapshot) !== JSON.stringify(await readInstalledMods(dev)))
         throw new Error("installed set changed before installation");
@@ -489,8 +491,8 @@ async function installCmd(a: Args, out: Out, target: "vendor" | "ram"): Promise<
 }
 
 register("install", {
-  summary: "install on /vendor (persistent); --bundle=zip or the working tree; --replace-natartos: the one-time migration, removes natartos and its leftovers",
-  usage: "tg install [--bundle=zip|--pr=<n>] [--mods=a,b] [--boot-start|--no-boot-start] [--replace-natartos]",
+  summary: "install on /vendor (persistent); --bundle=zip or the working tree; --replace-natartos: the one-time migration, removes natartos and its leftovers; --ignore-battery: also below 20 % without charging",
+  usage: "tg install [--bundle=zip|--pr=<n>] [--mods=a,b] [--boot-start|--no-boot-start] [--replace-natartos] [--ignore-battery]",
   run: (a, out) => installCmd(a, out, "vendor"),
 });
 

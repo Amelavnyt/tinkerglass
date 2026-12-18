@@ -9,7 +9,7 @@ import { buildHostTgd, fakeEnv, makeFakeRoot } from "../../../device/runtime/tgd
 import { readBundle, sha256Hex, writeBundle, type BundleMeta, type FileEntry } from "../src/bundle.ts";
 import { device, firmwareInfo } from "../src/contract.ts";
 import { status, tgdOk } from "../src/tgd.ts";
-import { install, reloadSession, setBootMode, startSession, uninstall } from "../src/install.ts";
+import { BATTERY_MIN_PERCENT, install, parseBattery, reloadSession, setBootMode, startSession, uninstall } from "../src/install.ts";
 import { isRunning, kv, sessionView, watchTiming } from "../src/session.ts";
 import { validateManifest } from "../src/mod/manifest.ts";
 import { FakeGoggles } from "./fake.ts";
@@ -441,6 +441,56 @@ function devTmp(dev: FakeGoggles): string {
   writeFileSync(join(tmp, "other"), "x");
   return tmp;
 }
+
+/** The pack's reports as dji_sys logs them (tgd.c battery_read): the last one counts. */
+function battery(dev: FakeGoggles, soc: number, charging: boolean) {
+  const log = join(dev.root, "blackbox/system/system.log");
+  mkdirSync(dirname(log), { recursive: true });
+  writeFileSync(log, "DUSS7F  : 1,10,real_soc:95,bat_on_charge:1,temperature:250\n" +
+    `DUSS7F  : 1,10,real_soc:${soc},bat_on_charge:${charging ? 1 : 0},temperature:310\nsomething else\n`);
+}
+
+test("the battery: the last report of the pack's MCU in dji_sys's log", async () => {
+  assert.deepEqual(parseBattery("x real_soc:97,bat_on_charge:1,y\nz real_soc:41,bat_on_charge:0,temperature:300\n"), { soc: 41, charging: false });
+  assert.deepEqual(parseBattery("real_soc:8,temperature:300"), { soc: 8, charging: false }, "no charge field: not charging");
+  assert.deepEqual(parseBattery("DUSS7F  : 1,10,real_soc:63,bat_on_charge:2"), { soc: 63, charging: true });
+  assert.equal(parseBattery(""), null);
+  assert.equal(parseBattery("real_soc:,bat_on_charge:1"), null, "a report cut short says nothing");
+});
+
+test("a real install does not start on a low battery that is not charging; --ignore-battery does", async () => {
+  const dev = await goggles();
+  battery(dev, BATTERY_MIN_PERCENT - 8, false);
+  const prior = dev.commands.length;
+  await assert.rejects(install(dev, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "vendor", log: quiet }),
+    /battery is at 12 % and not charging: charge it to 20 % or plug it in before installing/);
+  assert.ok(!existsSync(join(dev.root, "vendor/tinkerglass")), "nothing on /vendor");
+  assert.ok(!dev.commands.slice(prior).some((c) => /commit|remount|mkdir/.test(c)), "no upload, no commit");
+  const lines: string[] = [];
+  const res = await install(dev, await bundle("0.1.0"), { mods: [], bootStart: false },
+    { firmware: fw, target: "vendor", log: (l) => lines.push(l), ignoreBattery: true });
+  assert.equal(res.ok, true, res.error);
+  assert.match(lines.join("\n"), /warning: .*battery is at 12 %.*installing anyway/);
+  // an update reads the battery from the installed tgd's status: the same rule
+  await assert.rejects(install(dev, await bundle("0.1.1"), { mods: [], bootStart: false }, { firmware: fw, target: "vendor", log: quiet }),
+    /battery is at 12 %/);
+  // the way back is never refused: uninstall only warns
+  const out: string[] = [];
+  await uninstall(dev, false, (l) => out.push(l));
+  assert.match(out.join("\n"), /warning: .*battery is at 12 %.*before uninstalling/);
+  assert.ok(!existsSync(join(dev.root, "vendor/tinkerglass")));
+});
+
+test("a low battery that charges, a RAM try and an unknown battery do not stop an install", async () => {
+  const charging = await goggles();
+  battery(charging, 5, true);
+  assert.equal((await install(charging, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "vendor", log: quiet })).ok, true);
+  const ram = await goggles();
+  battery(ram, 5, false);
+  assert.equal((await install(ram, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "ram", log: quiet })).ok, true, "a RAM try writes no /vendor");
+  const unknown = await goggles();   // no report in the log
+  assert.equal((await install(unknown, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "vendor", log: quiet })).ok, true);
+});
 
 test("uninstall keeps settings and removes everything on /vendor", async () => {
   const dev = await goggles();
