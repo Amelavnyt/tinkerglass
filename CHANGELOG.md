@@ -6,6 +6,39 @@ Newest first.
 
 ## Unreleased
 
+### Security
+
+- Network 0.4.0: the hotspot is never open and has no public password any more. With none saved,
+  its first start makes a random one (16 characters, about 79 bits) and saves it, so the goggles'
+  Network page, the web app and `tg network --show-psk` show it. A saved `tinkerglass` (the old
+  default) is kept, with a warning. Screen Cast accepts Network `^0.3.0 || ^0.4.0`.
+- Analog 0.4.0: the radio hook's batch write writes only the radio RAM words the program uses, with
+  the values it uses ([view/radio_writes.h](mods/analog/view/radio_writes.h)); before, any address
+  but the transmitter's and the cores' release registers.
+- core.link 1.2.0: `WriteFile` refuses writes and deletes below `/cali`, `/cache`, `/blackbox`,
+  `/dev`, `/proc` and `/sys` (the goggles' calibration, DJI's update and boot trigger files, the
+  flight logs), as below `/system` and `/vendor`.
+- The web app's mod panels get a Content-Security-Policy that keeps them off the network.
+- Hosts switch SELinux to permissive only on a firmware build the list knows; on another one only
+  after the user says yes to that build (the web app asks; `tg`: `TG_UNTESTED_FIRMWARE=1`).
+- An install or update that writes `/vendor` refuses a battery below 20 % that is not charging
+  (`--ignore-battery` overrides; uninstall and RAM installs only warn).
+
+### Changed
+
+- PC Display 0.6.0: the bridge asks the PC for a keyframe when it needs one (`KeyRequest`); the web
+  panel answers at once, also on a still screen, and its periodic keyframe comes every 10 s instead of
+  every 2 s. The panel starts at 100 fps on a monitor of 100 Hz or more. Head poses carry the time
+  their IMU sample reached the goggles.
+- Analog 0.4.0: switched on with analog last and an O4 aircraft already linked, the goggles stay with
+  the aircraft (a toast says so); after a crash of the UI analog comes back as before. radio.log gets
+  the goggles' and the battery's temperature every 10 s.
+
+### core.settings 1.7.0
+
+- An open mod page shows a value saved meanwhile (by the web app, or by a mod: the hotspot password
+  the Network mod makes), unless the page has a change of its own not applied yet.
+
 ### Fixed
 
 - `tg_ui_open`, `tg_ui_open_popup` and `tg_ui_open_popup_at` load the shared palette when they open,

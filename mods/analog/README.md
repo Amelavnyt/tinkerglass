@@ -248,6 +248,12 @@ ANALOG row stays after DJI's rows, with a copy of the first aircraft tile that i
   5 s after DJI's UI starts. If an O4 aircraft has linked by then, they stay with it (digital, the channel still
   remembered) and say so; Analog in Select Aircraft switches. After a crash of DJI's UI in the same boot, analog
   comes back regardless (its radio was ours, so no O4 link can be there).
+- **A restart of DJI's UI blanks the picture.** When DJI's UI crashes, or the session starts it anew (a setting that is
+  not live changed on the goggles, a restart or an install from a host), `tgd` stops the mods' programs with it,
+  analog_view included ([session.c](../../device/runtime/tgd/session.c)): the picture is gone until analog resumes,
+  5 s after the new UI is up. After 3 crashes within 120 s the stock UI takes over and analog stays off until a power
+  cycle. In flight, change only live settings, and do not restart or install. The radio's emissions in analog
+  (DJI's search included) were not measured with a spectrum analyser.
 - **Known firmware only.** The UI's build number, every pointer that is replaced, and the radio firmware's words that
   are about to change are compared first. If one differs, it is left alone.
 - **The panel gets its timing back.** Analog changes its blanking only, for 59.94 or 50 Hz, with DJI's own calls, and goes back to

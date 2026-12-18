@@ -67,6 +67,10 @@ See [Writing a mod](docs/mods.md).
 2. Open the [web app](https://tinkerglass.org/app/) (or run `./tg web` locally).
 3. Click **Connect**, preview desired releases, then **Install** (or **Try** for a RAM-only session). The web app uses a configured mod proxy.
 
+Keep the goggles charged while installing (an install refuses a battery below 20 % that is not charging), and
+uninstall before you update DJI's firmware: tinkerglass knows only the builds in
+[contract/firmware.json](contract/firmware.json), and an update across it has not been tried.
+
 On Windows, the goggles' *BULK Interface (Interface 4)* needs the WinUSB driver once ([Zadig](https://zadig.akeo.ie)).
 iPhone and iPad can't connect: iOS has no WebUSB.
 
