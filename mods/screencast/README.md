@@ -168,7 +168,8 @@ active and the bridge logs the reason; choose a free port instead.
   Over the network the bridge refuses `--scale=1` and `--scale=2` with "NV12 over the network
   needs --scale=4" (360x270, about 31 Mbit/s). The H.264 liveview (20 Mbit/s at most) is the default.
 - **Security**: the stream has no authentication or encryption: anyone on the network can watch.
-  Change the hotspot's default password, or use `join` on a network you trust. The TCP listener is
+  The hotspot has a password of its own (the Network mod makes a random one unless you set yours), but anyone
+  who joins it can watch; or use `join` on a network you trust. The TCP listener is
   bound to the link's address. The UDP discovery socket is bound to every address (a directed
   broadcast reaches no other), but it answers only requests that arrive on the link's interface and
   address; `discovery=0` closes it.

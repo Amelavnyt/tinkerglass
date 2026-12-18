@@ -35,6 +35,9 @@ typedef struct {
     int kind, nopt, min, max, step, live, secret, nwhen;      /* kind TG_ITEM_ROW: a string, set in the web app only */
 } field_t;
 
+/* a settings file as a page read it: dev, inode (a save renames a new file in), size, mtime; present */
+typedef struct { unsigned long long dev, ino, size, mtime_ns; int present; } conf_seen_t;
+
 #define MAX_OPEN TG_LIMIT_MENU_ENTRIES
 typedef struct {
     const char *id, *name;
@@ -42,6 +45,7 @@ typedef struct {
     int app[MAX_OPEN], napp, nopen;                        /* app: those of them in this install's menu */
     field_t f[MAX_FIELDS];
     int nf;
+    conf_seen_t seen;                                      /* its settings file when the values were read */
 } modset_t;
 
 static modset_t g_mods[MAX_MODS];
@@ -437,7 +441,24 @@ static void sort_mods(void) {
         }
 }
 
+static conf_seen_t conf_seen(const char *mod) {
+    char name[96], p[TGC_PATH_MAX];
+    struct stat st;
+    conf_seen_t s = { 0, 0, 0, 0, 0 };
+    snprintf(name, sizeof name, "%s.conf", mod);
+    tgc_join(p, sizeof p, TG_PATH_CONFIG, name);
+    if (stat(p, &st) == 0)
+        s = (conf_seen_t){ (unsigned long long)st.st_dev, (unsigned long long)st.st_ino, (unsigned long long)st.st_size,
+                           (unsigned long long)st.st_mtim.tv_sec * 1000000000ull + (unsigned long long)st.st_mtim.tv_nsec, 1 };
+    return s;
+}
+
+static int conf_same(const conf_seen_t *a, const conf_seen_t *b) {
+    return a->present == b->present && a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->mtime_ns == b->mtime_ns;
+}
+
 static void load_values(modset_t *m) {
+    m->seen = conf_seen(m->id);   /* first: a save while the values are read makes the page read them again */
     for (int i = 0; i < m->nf; i++) {
         field_t *f = &m->f[i];
         if (tgc_cfg_get(m->id, f->key, f->value, sizeof f->value) < 0)
@@ -937,11 +958,25 @@ static int refresh_interval(void) {
 
 static uint64_t g_drawn;   /* the last frame's hash; 0: draw the next one (first, or after a key's modal) */
 
+/* An open page shows what is saved: when its mod's settings file changed (the web app saved, or the mod itself:
+ * the network mod saves the hotspot password it makes when the hotspot first starts), it reads the values again,
+ * unless the page has a change of its own not applied yet. The focus stays on its field. */
+static int reread_page(console_t *c) {
+    if (c->page < 0 || c->page >= g_nmods) return 0;
+    modset_t *m = &g_mods[c->page];
+    conf_seen_t now = conf_seen(m->id);
+    if (conf_same(&now, &m->seen) || mod_changes(m)) return 0;
+    if (c->field >= 0 && c->field < MAX_ROWS && g_rows[c->field].what == ROW_FIELD) c->follow = g_rows[c->field].i;
+    load_values(m);
+    return 1;
+}
+
 static int refresh(tg_ui *ui, console_t *c) {
     int changed = tg_ui_load_palette(ui);
     if (changed) g_drawn = 0;
     changed |= refresh_home();
     changed |= refresh_logs();
+    changed |= reread_page(c);
     for (int i = 0; i < g_napps; i++) {
         app_t *a = &g_apps[i];
         if (a->kind != APP_TOGGLE) continue;

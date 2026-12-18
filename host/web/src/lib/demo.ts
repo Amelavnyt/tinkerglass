@@ -116,7 +116,7 @@ export async function demo(name: string) {
     case "network":
     case "network-join": {
       // Screen Cast playing a recording of the liveview (a `tg screencast --out` file served as
-      // /demo-liveview.h264), and the Network panel: the hotspot with the public password, or a joined network
+      // /demo-liveview.h264), and the Network panel: the hotspot before its first start (no password made yet), or a joined network
       connect();
       const s = status();
       for (const id of ["screencast", "network"]) {

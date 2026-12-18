@@ -1,6 +1,6 @@
 // `tg network`: the network mod's settings from the command line, checked as the goggles' program checks them
 // (mods/network/web/settings.ts); the password is shown only when asked for.
-import { AP_ADDRESS, apChannel, bandOf, BANDS, CHANNELS_5G, FALLBACK_COUNTRY, FIELDS, fromConfig, invalid, LIMITS, MODES, problems, pskState, type Band, type Mode, type Network } from "../../../mods/network/web/settings.ts";
+import { AP_ADDRESS, apChannel, bandOf, BANDS, CHANNELS_5G, FALLBACK_COUNTRY, FIELDS, fromConfig, invalid, LIMITS, MODES, problems, PUBLIC_PSK, pskState, type Band, type Mode, type Network, type PskState } from "../../../mods/network/web/settings.ts";
 
 /** Flags the command takes besides the settings. */
 const OTHER = ["show-psk", "json", "serial"];
@@ -12,7 +12,8 @@ export function networkChanges(flags: Map<string, string | true>, pos: string[] 
   if (pos.length) throw new Error(`unexpected word after the flags: they take their value with = (--ssid=NAME, --psk=PASSWORD, --serial=SERIAL)`);
   // before unknown flags are named: `--psk --my-pass` parses as a bare --psk and a flag that is the password
   for (const field of ["psk", "ap_psk"])
-    if (flags.get(field) === true) throw new Error(`--${field} needs a value: --${field}=PASSWORD, or --${field}= for an open network`);
+    if (flags.get(field) === true)
+      throw new Error(`--${field} needs a value: --${field}=PASSWORD, or --${field}= ${field === "ap_psk" ? "for the goggles to make one" : "for an open network"}`);
   for (const k of flags.keys()) if (!(FIELDS as readonly string[]).includes(k) && !OTHER.includes(k)) throw new Error(`unknown flag --${k}`);
   const out: Partial<Network> = {};
   for (const field of FIELDS) {
@@ -54,7 +55,12 @@ const BAND: Record<Band, string> = {
   "5": "5: 5 GHz below 5.725 GHz",
   "24": "24: 2.4 GHz only",
 };
-const PSK = { default: "the public default: change it (--ap_psk=PASSWORD)", open: "none: an open network", set: "set (--show-psk shows it)" };
+const PSK: Record<PskState, string> = {
+  unmade: "none saved yet: the goggles make a random one when the hotspot first starts (--show-psk shows it then)",
+  public: `${PUBLIC_PSK}, the old public default: change it (--ap_psk=PASSWORD, or --ap_psk= for the goggles to make one)`,
+  open: "none: an open network",
+  set: "set (--show-psk shows it)",
+};
 
 /** Human lines; the password only with `showPsk`. */
 export function networkText(n: Network, showPsk: boolean): string {
@@ -63,7 +69,7 @@ export function networkText(n: Network, showPsk: boolean): string {
     `join:      ${n.ssid || "(not set: --ssid=NAME)"}`,
     `join pass: ${showPsk ? (n.psk || "(none)") : n.psk ? "set" : "none"}`,
     `hotspot:   ${n.ap_ssid}`,
-    `hot. pass: ${showPsk ? (n.ap_psk || "(none: an open network)") : PSK[pskState(n.ap_psk)]}`,
+    `hot. pass: ${showPsk && n.ap_psk ? n.ap_psk : PSK[pskState(n.ap_psk)]}`,
     `channel:   ${apChannel(n)} (${n.hotspot_5g ? "5 GHz, --channel_5g" : "2.4 GHz, --channel"}, hotspot only)`,
     `band:      ${BAND[n.band]}`,
     `country:   ${n.country || FALLBACK_COUNTRY} (5 GHz hotspot; --country=CC overrides)`,

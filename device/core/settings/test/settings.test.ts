@@ -539,8 +539,11 @@ interface Screen { title: string; note: string; content: boolean; live: { label:
 function screens(r: string, keys: string, remember = false): Screen[] {
   const file = join(mkdtempSync(join(TMP, "text-")), "screens.txt");
   run(r, keys, undefined, remember, file);
+  return readScreens(file);
+}
+function readScreens(file: string): Screen[] {
   const out: Screen[] = [];
-  for (const line of readFileSync(file, "utf8").split("\n")) {
+  for (const line of (existsSync(file) ? readFileSync(file, "utf8") : "").split("\n")) {
     const f = line.split("\t");
     if (f[0] === "screen") out.push({ title: f[1], note: f[2], content: f[3] === "1", live: [], items: [] });
     else if (f[0] === "live") out.at(-1)!.live.push({ label: f[1], value: f[2], dot: f[3] });
@@ -729,13 +732,50 @@ test("the network page shows the hotspot password and the join name, never the j
   const network = validateManifest(JSON.parse(readFileSync(join(REPO, "mods/network/mod.json"), "utf8")));
   const r = root(undefined, bundle(network));
   const strings = () => of(last(r, `${RAIL},OK`), K.ROW).map((i) => [i.label, i.value]);
-  assert.deepEqual(strings(), [["Hotspot name", "tinkerglass"], ["Hotspot password", "tinkerglass"], ["Hotspot country", "US"]]);
+  // none saved: the network program makes one the first time the hotspot starts (an open page then shows it)
+  assert.deepEqual(strings(), [["Hotspot name", "tinkerglass"], ["Hotspot password", "not set"], ["Hotspot country", "US"]]);
   writeFileSync(join(r, "data/tinkerglass/config/network.conf"), "ap_psk=a long passphrase\n");
   assert.deepEqual(strings()[1], ["Hotspot password", "a long passphrase"]);
   writeFileSync(join(r, "data/tinkerglass/config/network.conf"), "mode=join\n");
   assert.deepEqual(strings(), [["Network name", "not set"], ["Network password", "not set"]]);
   writeFileSync(join(r, "data/tinkerglass/config/network.conf"), "mode=join\nssid=Home Net\npsk=hunter2hunter2\n");
   assert.deepEqual(strings(), [["Network name", "Home Net"], ["Network password", "set"]]);
+});
+
+test("an open page follows its settings file: a value saved meanwhile shows, a change not applied yet stays", async () => {
+  const network = validateManifest(JSON.parse(readFileSync(join(REPO, "mods/network/mod.json"), "utf8")));
+  const r = root(undefined, bundle(network, background));
+  const file = join(mkdtempSync(join(TMP, "follow-")), "screens.txt");
+  const p = spawn(BIN, [], {
+    env: { ...process.env, TG_ROOT: r, TG_UI_KEYS: "-", TG_UI_FONTS: join(REPO, "device/lib/ui/font"), TG_UI_TEXT: file },
+    stdio: ["pipe", "ignore", "inherit"],
+  });
+  const screen = () => readScreens(file).at(-1);
+  const row = (label: string) => screen()?.items.find((i) => i.label === label);
+  async function until(what: string, ok: () => boolean) {
+    for (const end = Date.now() + 10000; !ok(); await new Promise((done) => setTimeout(done, 50)))
+      if (Date.now() > end) assert.fail(`${what}: the last screen is ${JSON.stringify(screen())}`);
+  }
+  try {
+    p.stdin.write("DOWN\nOK\nDOWN\nOK\n");    // Mods, the second row (Background, Network)
+    await until("the Network page", () => screen()?.title === "Network" && row("Hotspot password")?.value === "not set");
+    // the network program saves the password it makes as the hotspot first starts
+    writeFileSync(join(r, "data/tinkerglass/config/network.conf"), "ap_psk=abcd-efgh-jkmn-pqrs\n");
+    await until("the saved password", () => row("Hotspot password")?.value === "abcd-efgh-jkmn-pqrs");
+    assert.equal(screen()!.items.find((i) => i.sel)?.label, "Mode", "the focus stays");
+    // a change staged on the page is not replaced by one saved elsewhere; Back applies it
+    p.stdin.write("BACK\nUP\nOK\nRIGHT\n");
+    await until("a staged picture", () => screen()?.title === "Background" && row("Background")?.value === "Aurora");
+    writeFileSync(join(r, "data/tinkerglass/config/background.conf"), "picture=Stars\nscreensaver=Background\n");
+    await new Promise((done) => setTimeout(done, 2000));
+    assert.equal(row("Background")?.value, "Aurora");
+    p.stdin.write("BACK\n");
+    await until("applied", () => conf(r) === "picture=Aurora\nscreensaver=Background\n");
+  } finally {
+    const exited = new Promise((done) => p.once("exit", done));
+    p.stdin.end();
+    if (p.exitCode === null && p.signalCode === null) await exited;
+  }
 });
 
 test("the strings set in the web app sit at the pane's foot, however few rows are above them", () => {

@@ -12,7 +12,7 @@
     "source": "https://github.com/tinkerglass-org/tinkerglass/tree/main/mods/screencast"
   },
   "platforms": { "zv902": "1.0.1600" },
-  "requires": { "network": "^0.3.0" },
+  "requires": { "network": "^0.3.0 || ^0.4.0" },
   "default": false,
   "maturity": "beta",
   "capabilities": ["subscribes to DJI's liveview and wireless-decoder media data channels while a PC watches (H.264 and drone sources)", "the USB video interface (one program at a time)", "reads the Network mod's link status and address", "a TCP port on the Network link's address with no password, and a UDP discovery port that answers only on that link"],

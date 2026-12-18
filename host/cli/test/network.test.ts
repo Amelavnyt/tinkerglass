@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { installedNetwork, networkChanges, networkJson, networkText } from "../src/network.ts";
 import { tgd } from "../../core/src/tgd.ts";
 import type { Device } from "../../core/src/device.ts";
-import { DEFAULTS } from "../../../mods/network/web/settings.ts";
+import { DEFAULTS, PUBLIC_PSK } from "../../../mods/network/web/settings.ts";
 import "../src/commands.ts";
 import { commands } from "../src/registry.ts";
 
@@ -19,6 +19,9 @@ test("tg network turns flags into checked settings", () => {
   assert.throws(() => networkChanges(flags({ mode: "ap" })), /--mode must be hotspot or join/);
   assert.throws(() => networkChanges(flags({ psk: "short" })), /--psk must be empty .* or 8 to 63/);
   assert.throws(() => networkChanges(flags({ psk: true })), /--psk= for an open network/);
+  assert.throws(() => networkChanges(flags({ ap_psk: true })), /--ap_psk= for the goggles to make one/);
+  assert.deepEqual(networkChanges(flags({ ap_psk: "" })), { ap_psk: "" });
+  assert.throws(() => networkChanges(flags({ ap_psk: "short" })), /--ap_psk must be 8 to 63 characters, or empty for the goggles to make one/);
   assert.throws(() => networkChanges(flags({ ssid: "a".repeat(33) })), /--ssid must be 1 to 32 bytes/);
   assert.throws(() => networkChanges(flags({ channel: "14" })), /--channel must be 1 to 13/);
   assert.throws(() => networkChanges(flags({ channel: "36" })), /--channel must be 1 to 13/);
@@ -40,7 +43,10 @@ test("the password is shown only when asked for", () => {
   assert.equal(networkJson(n, false).pskState, "set");
   assert.match(networkText(n, true), /my secret pass/);
   assert.equal(networkJson(n, true).ap_psk, "my secret pass");
-  assert.match(networkText({ ...n, ap_psk: DEFAULTS.ap_psk }, false), /public default: change it/);
+  assert.match(networkText({ ...n, ap_psk: DEFAULTS.ap_psk }, false), /hot\. pass: none saved yet: the goggles make a random one when the hotspot first starts/);
+  assert.match(networkText({ ...n, ap_psk: DEFAULTS.ap_psk }, true), /hot\. pass: none saved yet/);
+  assert.equal(networkJson({ ...n, ap_psk: "" }, false).pskState, "unmade");
+  assert.match(networkText({ ...n, ap_psk: PUBLIC_PSK }, false), /tinkerglass, the old public default: change it/);
   assert.match(networkText(n, false), /address: {3}192\.168\.4\.1/);
   assert.equal(networkJson({ ...n, mode: "join" }, false).address, null);
 });
