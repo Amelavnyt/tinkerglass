@@ -66,7 +66,10 @@ function container(): number {
     "pnpm test",
     `bash ${BRIDGE_TESTS}`,
   ].join(" && ");
-  return run(rt, ["run", "--rm", "--tmpfs", "/tmp:exec,mode=1777", "--volume", `${ROOT}:/src:ro`, "--volume", `${STORE}:/pnpm-store`, IMAGE, "sh", "-c", script]);
+  // Docker lets any process bind ports below 1024 in a container (the sysctl at 0); keep Linux's
+  // default, as on the goggles, so the tests of a refused low port see it refused
+  return run(rt, ["run", "--rm", "--sysctl", "net.ipv4.ip_unprivileged_port_start=1024", "--tmpfs", "/tmp:exec,mode=1777",
+    "--volume", `${ROOT}:/src:ro`, "--volume", `${STORE}:/pnpm-store`, IMAGE, "sh", "-c", script]);
 }
 
 register(`${DEV}test`, {
