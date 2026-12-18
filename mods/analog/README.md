@@ -241,7 +241,10 @@ ANALOG row stays after DJI's rows, with a copy of the first aircraft tile that i
 - **O4 gets its own radio back.** The channel table is changed only while analog is on: every way out of analog restarts
   the radio with DJI's firmware and tables. If the service and the modded UI are both killed at once, a power cycle does.
 - **DJI's radio firmware stays as it is.** The hook is only ever in the radio's RAM and is loaded anew each time analog
-  starts. With the mod installed and boot start on, the goggles come back in the mode used last, analog included.
+  starts. With the mod installed and boot start on, the goggles come back in the mode used last, analog included,
+  5 s after DJI's UI starts. If an O4 aircraft has linked by then, they stay with it (digital, the channel still
+  remembered) and say so; Analog in Select Aircraft switches. After a crash of DJI's UI in the same boot, analog
+  comes back regardless (its radio was ours, so no O4 link can be there).
 - **Known firmware only.** The UI's build number, every pointer that is replaced, and the radio firmware's words that
   are about to change are compared first. If one differs, it is left alone.
 - **The panel gets its timing back.** Analog changes its blanking only, for 59.94 or 50 Hz, with DJI's own calls, and goes back to

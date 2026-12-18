@@ -22,6 +22,8 @@ static inline int stock_ui_is_flying(int connected, int motors, int64_t now_ms, 
 }
 /* Any thread: a connected O4 aircraft has its motors on, or had when the link went less than 10 s ago */
 int stock_ui_flying(void);
+/* Any thread: an O4 aircraft is connected, armed or not (DJI's OSD summary; 0 where this UI does not tell) */
+int stock_ui_linked(void);
 /* UI thread: say why ANALOG was refused (the aircraft is armed) */
 void stock_ui_refuse(void);
 /* Any thread: the same with another reason, a string that stays */

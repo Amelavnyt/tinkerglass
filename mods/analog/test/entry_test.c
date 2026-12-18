@@ -20,8 +20,11 @@
 static int fake_analog = 1;
 int stock_ui_analog(void) { return fake_analog; }
 int stock_ui_flying(void) { return 0; }
+static int fake_linked;
+int stock_ui_linked(void) { return fake_linked; }
 void stock_ui_set(int analog, int connecting, int hud_battery, const char *message) { (void)analog; (void)connecting; (void)hud_battery; (void)message; }
-void stock_ui_refuse_later(const char *why) { (void)why; }
+static const char *refused_why;
+void stock_ui_refuse_later(const char *why) { refused_why = why; }
 
 static int toggled[2];
 static void *toggled_self;
@@ -69,6 +72,13 @@ int main(void)
     CHECK(test_decide("locked=0\nmode=0\n", 0, 0) == E_SEARCH,
           "nothing remembered: search + the list");
 
+    /* ---- analog on last: back at the UI's start, unless switched on with an O4 aircraft linked ---- */
+    CHECK(test_resume(1, 0, 0), "switched on, no aircraft: analog again");
+    CHECK(!test_resume(1, 0, 1), "switched on, an O4 aircraft linked: it stays digital");
+    CHECK(test_resume(1, 1, 0), "the UI crashed in this boot: the picture comes back");
+    CHECK(test_resume(1, 1, 1), "the UI crashed in this boot: whatever DJI's UI says about an aircraft");
+    CHECK(!test_resume(0, 0, 0) && !test_resume(0, 1, 1), "digital last: nothing to resume");
+
     /* ---- the tune command (ch is 1-based on the wire) ---- */
     char cmd[64];
     test_tune_cmd(cmd, sizeof cmd, "locked=1\nband=R\nchannel=4\nfreq_mhz=5806\n");
@@ -105,6 +115,42 @@ int main(void)
     CHECK(stock_ui_is_flying(0, 1, 4000, &until) && stock_ui_is_flying(0, 0, 12999, &until), "a gap in the link changes nothing");
     CHECK(!stock_ui_is_flying(0, 1, 13000, &until), "a lost aircraft does not block for good");
     CHECK(stock_ui_is_flying(1, 1, 20000, &until) && !stock_ui_is_flying(1, 0, 20250, &until), "disarmed: free at once");
+
+    /* ---- the resume, over the files: the conf, the command file and the radio's boot ---- */
+    {
+        char d[] = "/tmp/tg-resume-XXXXXX", t[512], boot[64] = "";
+        CHECK(mkdtemp(d) != NULL, "a directory");
+        H = &(tg_host){ .log = count_log };
+        snprintf(g_cmd, sizeof g_cmd, "%s/analog.cmd", d);
+        snprintf(g_conf, sizeof g_conf, "%s/analog.conf", d);
+        snprintf(g_radio, sizeof g_radio, "%s/radio", d);
+        snprintf(g_lock, sizeof g_lock, "%s/service.lock", d);
+        FILE *b = fopen("/proc/sys/kernel/random/boot_id", "r");
+        if (b) { if (!fgets(boot, sizeof boot, b)) boot[0] = 0; fclose(b); }
+#define PUT(path, text) do { FILE *w_ = fopen(path, "w"); fputs(text, w_); fclose(w_); } while (0)
+#define GET(path) (read_file(path, t, sizeof t) < 0 ? "" : t)
+        PUT(g_conf, ON);
+        fake_linked = 1; refused_why = NULL; g_coming = 40;
+        service_resume();
+        CHECK(!strcmp(GET(g_conf), "mode=0\nlocked=1\nband=R\nchannel=4\nfreq_mhz=5806\n"), "switched on with O4 linked: digital, the channel kept");
+        CHECK(access(g_cmd, F_OK) != 0 && g_coming == 0, "no command, and DJI's UI is not held for analog");
+        CHECK(refused_why && strstr(refused_why, "O4 aircraft is linked"), "and the pilot is told why");
+        PUT(g_conf, ON);
+        PUT(g_radio, boot);
+        refused_why = NULL;
+        service_resume();
+        CHECK(!strcmp(GET(g_cmd), TUNE) && !strncmp(GET(g_conf), "mode=1\n", 7) && !refused_why, "the UI crashed in this boot: analog again");
+        unlink(g_cmd); unlink(g_radio);
+        fake_linked = 0;
+        service_resume();
+        CHECK(!strcmp(GET(g_cmd), TUNE), "switched on, no aircraft linked: analog again");
+#undef PUT
+#undef GET
+        unlink(g_cmd); unlink(g_conf);
+        char p[96];
+        snprintf(p, sizeof p, "%s/files.lock", d); unlink(p); rmdir(d);
+        H = NULL;           /* see_through.c, in this unit too, takes a host for the build check passed */
+    }
 
     /* ---- the conf: all or nothing ---- */
     char dir[] = "/tmp/tg-entry-XXXXXX", path[64], text[9000];
