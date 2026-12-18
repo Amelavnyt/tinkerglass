@@ -227,6 +227,10 @@ ANALOG row stays after DJI's rows, with a copy of the first aircraft tile that i
 ## Safety
 
 - **The mod only receives.** The hook has no command to transmit and refuses writes to the transmitter's registers.
+  Its write command writes only the radio RAM words the program uses, with the values it uses
+  ([view/radio_writes.h](view/radio_writes.h): the search's channels, the gain bytes of its gain tables, the DC
+  correction, the search's branch and state); anything else in a request is skipped. `test/radio_writes.test.ts` sends
+  every message `view/radio.c` builds through that check.
   Whether DJI's firmware sends anything by itself while it searches for an aircraft was not measured.
 - **The 2.4 GHz link to DJI's remotes is off while analog is on** ([view/gfsk.c](view/gfsk.c)). It is a module of its own that
   hops over its channels without a remote too. Its DJI service is stopped and the chip held in reset; leaving analog starts

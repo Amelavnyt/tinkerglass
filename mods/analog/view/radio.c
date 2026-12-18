@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "radio.h"
+#include "radio_writes.h"
 #include "tg_contract.h"
 #include <dirent.h>
 #include <errno.h>
@@ -158,12 +159,14 @@ int radio_hooked(void) {
 /* The firmware fills in its search's channels about 0.3 s after the hook answers, passing through other values, and
  * starts to listen within 20 ms. An aircraft that is switched on is found in the first second; once linked, the
  * radio no longer follows these words. So they are changed the moment they are there. */
-#define SCAN_CH    0x71286ab0u
+#define SCAN_CH    RW_SCAN0_A
 #define SCAN_STOCK 0x00040a00u
 #define TUNED      0x71248f7cu
+typedef struct { req_t q; uint32_t w[4][2]; } park_msg_t;
+static const park_msg_t PARK_MSG = { { MAGIC, CMD_WRITE, { 4, 0, 0, 0 } }, {
+    { RW_SCAN0_A, 0x00040000u | PARK }, { RW_SCAN1_A, PARK << 16 | 1u }, { RW_SCAN0_B, 0x00040000u | PARK }, { RW_SCAN1_B, 0x00050000u | PARK } } };
 int radio_park(int wait_ms, const volatile int *stop) {
-    static const struct { req_t q; uint32_t w[4][2]; } m = { { MAGIC, CMD_WRITE, { 4, 0, 0, 0 } }, {
-        { SCAN_CH, 0x00040000u | PARK }, { 0x71286ab8u, PARK << 16 | 1u }, { 0x71286ac4u, 0x00040000u | PARK }, { 0x71286ac8u, 0x00050000u | PARK } } };
+    const park_msg_t m = PARK_MSG;
     const uint64_t end = now_us() + (uint64_t)wait_ms * 1000u;
     int there = 0;
     while (!there && !(stop && *stop) && now_us() < end) {
@@ -348,13 +351,13 @@ static int chunk(const req_t *q, const req_t *next) {
  * a receive window; holding the search keeps the window and with it the gain. So all three become
  * the gain we want, and a change needs a new window: the search runs for one request, then it is
  * held again. All of it is the radio's RAM; radio_close() puts the stock values back. */
-#define SEARCH_WORD  0x7302a690u
-#define SEARCH_STOCK 0xe027e146u
-#define GAIN_TABLES  5u
+#define SEARCH_WORD  RW_SEARCH_WORD
+#define SEARCH_STOCK RW_SEARCH_STOCK
+#define GAIN_TABLES  RW_GAIN_TABLES
 static const struct { uint32_t addr, a, b; } GAIN[GAIN_TABLES] = {      /* a: .. .. g0 g1, b: g2 .. .. .. */
-    { 0x71277468u, 0x0aec1900u, 0x06121e2du }, { 0x712775a4u, 0x0aec1900u, 0x06121e2du },
-    { 0x712776e0u, 0x0aec1900u, 0x06121e2du }, { 0x7127781cu, 0x0aec1900u, 0x06121e28u },
-    { 0x71277958u, 0x0aec1900u, 0x06121e2du },
+    { RW_GAIN(0), 0x0aec1900u, 0x06121e2du }, { RW_GAIN(1), 0x0aec1900u, 0x06121e2du },
+    { RW_GAIN(2), 0x0aec1900u, 0x06121e2du }, { RW_GAIN(3), 0x0aec1900u, 0x06121e28u },
+    { RW_GAIN(4), 0x0aec1900u, 0x06121e2du },
 };
 /* Next to them, the receiver's calibration for our band, by antenna and for both bandwidths. Two of its bytes
  * switch the DC correction, which takes a signal's mean for an offset, and FM's mean over a short time is anything:
@@ -363,11 +366,10 @@ static const struct { uint32_t addr, a, b; } GAIN[GAIN_TABLES] = {      /* a: ..
  *   0x00000100  slow tracking: 1-5 % (measured at 20 MHz).
  * Until the search has been on its second channel, the lowest bit is set too.
  * So only the slow one. What stays of that is taken out of the phases (offset.c). */
-#define DC_WORDS 8u
-#define DC_STOCK 0x01000100u
-#define DC_TRACK 0x00000100u
-static const uint32_t DC[DC_WORDS] = { 0x7120ebd4u, 0x7120ebf0u, 0x7120ec0cu, 0x7120ec28u,
-                                       0x7120ec44u, 0x7120ec60u, 0x7120ec7cu, 0x7120ec98u };
+#define DC_WORDS RW_DC_WORDS
+#define DC_STOCK RW_DC_STOCK
+#define DC_TRACK RW_DC_TRACK
+static const uint32_t DC[DC_WORDS] = { RW_DC(0), RW_DC(1), RW_DC(2), RW_DC(3), RW_DC(4), RW_DC(5), RW_DC(6), RW_DC(7) };
 typedef struct { req_t q; uint32_t w[2 * GAIN_TABLES + DC_WORDS + 1][2]; } gain_msg_t;
 
 /* The message that sets a gain (RADIO_GAIN_NONE: the stock three) and lets the search run */
@@ -423,7 +425,7 @@ static int write_streaming(gain_msg_t *pm) {
  * the presets) on the same channel, and is held again. 0 samples lost, a few lines. At 20 MHz with four receivers
  * (beyond the search's own limit of two) about one in 500-1000 of these stalls L1C into an assert and the radio
  * restarts (stress, 2026-12-09); flights change gain about once a minute, so that is one restart in 8-16 hours. */
-#define SEARCH_STATE 0x71248f40u        /* the held search's state: 2 */
+#define SEARCH_STATE RW_SEARCH_STATE    /* the held search's state: 2 */
 static int gain_set_gapless(int db) {
     gain_msg_t m;
     gain_msg(&m, db);

@@ -17,6 +17,7 @@
 #include "../view/iq_pack.h"
 #include "../view/antenna.h"
 #include "../view/fastgain.h"
+#include "../view/radio_writes.h"
 #include "cp_offload.h"
 #include "iq_pack_lut.h"
 
@@ -82,6 +83,9 @@ typedef int      (*dev_write_fn)(void *dev, uint32_t off, const void *buf, uint3
 #define L1C_SEARCH_BR        0x7302a690u
 #define L1C_SEARCH_STOCK     0xe027e146u
 #define L1C_SEARCH_HOLD      0xe11ae11bu
+_Static_assert(L1C_SEARCH_BR == RW_SEARCH_WORD && L1C_SEARCH_STOCK == RW_SEARCH_STOCK && L1C_SEARCH_HOLD == RW_SEARCH_HOLD &&
+               G3_SCAN_SLOT0_A == RW_SCAN0_A && G3_SCAN_SLOT1_A == RW_SCAN1_A && G3_SCAN_SLOT0_B == RW_SCAN0_B &&
+               G3_SCAN_SLOT1_B == RW_SCAN1_B, "the words the program writes are the ones the hook knows (view/radio_writes.h)");
 
 struct __attribute__((packed)) odji_req {
     uint32_t magic;
@@ -132,12 +136,20 @@ static void map_shareram_mpu_r12(void)
     __asm__ volatile("dsb sy\n\tisb sy\n\t" ::: "memory");
 }
 
-/* Receive only: no writes to the transmitter or to the cores' reset and release registers */
+/* Receive only: no writes to the transmitter or to the cores' reset and release registers. CMD_W32_BATCH also writes
+ * only the words, and values, of view/radio_writes.h: this stays as a second fence. */
 static int is_write_forbidden(uint32_t addr)
 {
     if (addr >= 0x52080000u && addr < 0x520a0000u) return 1; /* TXDFETOP/TXDFE/TXSRP/TXBRP */
     if (addr >= 0x50013150u && addr < 0x50013160u) return 1; /* CP/TX core release regs */
     return 0;
+}
+
+/* CMD_W32_BATCH: a word the program writes (view/radio_writes.h), with a value it may hold. The current word is read
+ * only where the check needs it, a gain table's: never an address only the request names. */
+static COLD int w32_allowed(uint32_t a, uint32_t v)
+{
+    return !is_write_forbidden(a) && rw_allowed(a, v, rw_needs_now(a) ? REG32(a) : 0u);
 }
 
 static uint32_t get_live_dump_base(void)
@@ -149,12 +161,10 @@ static uint32_t get_live_dump_base(void)
     return base;
 }
 
-/* Receive-only 5 GHz NF band validator (5.13-5.249 GHz & expanded Band 4: 5.4705-5.9695 GHz) */
+/* Receive-only 5 GHz NF band validator (5.13-5.249 GHz & expanded Band 4: 5.4705-5.9695 GHz, all 48 analog FPV channels) */
 static int is_valid_nf(uint32_t nf)
 {
-    if (nf >= 0x0810u && nf <= 0x0887u) return 1; /* 5130.0 .. 5249.0 MHz */
-    if (nf >= 0x08ecu && nf <= 0x0adfu) return 1; /* 5470.5 .. 5969.5 MHz (all 48 analog FPV ch) */
-    return 0;
+    return rw_valid_nf(nf);
 }
 
 /* Let the stock search run again: it is what carries out a tune or a bw change */
@@ -1750,9 +1760,9 @@ COLD static void odji_sdr_task(void *arg)
             const uint32_t *kv = (const uint32_t *)(g_rx_buf + sizeof(struct odji_req));
             uint32_t ok = 0u;
             for (uint32_t i = 0; i < pairs; i++) {
-                uint32_t a = kv[i * 2u] & ~3u;
-                if (is_write_forbidden(a)) continue;
-                REG32(a) = kv[i * 2u + 1u];
+                uint32_t a = kv[i * 2u] & ~3u, v = kv[i * 2u + 1u];
+                if (!w32_allowed(a, v)) continue;
+                REG32(a) = v;
                 ok++;
             }
             send_rsp(opened, CMD_W32_BATCH, ok, NULL, 0u);
