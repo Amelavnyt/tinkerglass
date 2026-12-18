@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { validateManifest } from "../../core/src/mod/manifest.ts";
 import { device } from "../../core/src/contract.ts";
-import { installedPanelAsset, PanelHost, PanelPreferences, type PanelOperations, type PanelVideo } from "../src/lib/panel-host.ts";
+import { captureOptions, installedPanelAsset, PanelHost, PanelPreferences, type CaptureOptions, type PanelCapture, type PanelOperations, type PanelVideo } from "../src/lib/panel-host.ts";
+import { fit } from "../src/lib/panel-capture.ts";
 import { PANEL_CSP, panelDocument, panelHeight } from "../src/lib/panel-frame.ts";
 
 test("panel height messages are scoped to the current frame and bounded", () => {
@@ -42,7 +43,8 @@ test("a panel's policy keeps it off the network: its own inline code, nothing it
 });
 
 function fixture(openVideo?: () => Promise<PanelVideo>, readFile?: (path: string) => Promise<Uint8Array>,
-  getPreference?: (key: string) => Promise<string | null>, restartApproved = false, onclose?: () => void) {
+  getPreference?: (key: string) => Promise<string | null>, restartApproved = false, onclose?: () => void,
+  startCapture?: (options: CaptureOptions) => Promise<PanelCapture>) {
   const manifest = validateManifest({
     schema: 3, id: "alpha", name: "Alpha", version: "1.0.0", summary: "test",
     platforms: { zv902: "1.0.1600" },
@@ -75,6 +77,7 @@ function fixture(openVideo?: () => Promise<PanelVideo>, readFile?: (path: string
       recv: async () => new Promise<Uint8Array>((resolve) => { releaseRead = resolve; }),
       close: async () => { calls.push("close"); },
     })),
+    startCapture: startCapture ?? (async () => { throw new Error("no capture"); }),
   };
   const channel = new MessageChannel();
   const host = new PanelHost(channel.port1, manifest, ops, onclose);
@@ -287,5 +290,77 @@ test("panel close notification invokes onclose callback", async () => {
     f.port.postMessage({ version: 1, id: 100, method: "panel.close", params: {} });
     await done;
     assert.equal(closed, 1);
+  } finally { await f.host.close(); f.port.close(); }
+});
+
+const encoder = { codec: "avc1.640028", bitrate: 20_000_000, framerate: 60, bitrateMode: "constant", hardwareAcceleration: "prefer-hardware" };
+const captureRequest = { surface: "window", width: 1920, height: 1080, fps: 60, gop: 600, encoders: [encoder] };
+
+test("capture requests are checked field by field", () => {
+  const ok = captureOptions({ ...captureRequest, extra: 1, encoders: [{ ...encoder, scalabilityMode: "L1T3" }] });
+  assert.deepEqual(ok, captureRequest, "unknown fields are dropped");
+  for (const bad of [
+    { surface: "camera" }, { width: 1921 }, { height: 4320 }, { fps: 0 }, { gop: 0.5 }, { encoders: [] },
+    { encoders: Array(17).fill(encoder) }, { encoders: [{ ...encoder, codec: "vp8" }] },
+    { encoders: [{ ...encoder, bitrate: 1e12 }] }, { encoders: [{ ...encoder, hardwareAcceleration: "gpu" }] },
+  ]) assert.throws(() => captureOptions({ ...captureRequest, ...bad }), JSON.stringify(bad));
+});
+
+test("a source is fitted inside the goggles' frame with its aspect kept, and not scaled at that size", () => {
+  assert.deepEqual(fit(1920, 1080, 1920, 1080), { x: 0, y: 0, w: 1920, h: 1080 });
+  assert.deepEqual(fit(2560, 1440, 1920, 1080), { x: 0, y: 0, w: 1920, h: 1080 });
+  assert.deepEqual(fit(1440, 1080, 1920, 1080), { x: 240, y: 0, w: 1440, h: 1080 });
+  assert.deepEqual(fit(3440, 1440, 1920, 1080), { x: 0, y: 138, w: 1920, h: 804 });
+});
+
+function fakeCapture(log: string[]): PanelCapture {
+  let n = 0;
+  return {
+    info: { encoder: 0, failures: [], codec: "avc1.640028", width: 1920, height: 1080 },
+    read: async () => ({ key: n++ === 0, bytes: new Uint8Array([n]) }),
+    key: () => { log.push("key"); },
+    stats: () => ({ captureFps: 60, trackFps: 60, source: "1920x1080", encDropped: 0, encodeP50: 2 }),
+    close: async () => { log.push("close"); },
+  };
+}
+
+test("capture runs one at a time, moves chunks to the panel and stops with the panel", async () => {
+  const log: string[] = [];
+  const f = fixture(undefined, undefined, undefined, false, undefined, async (o) => { log.push(`start:${o.surface}`); return fakeCapture(log); });
+  try {
+    assert.equal((await f.request("capture.read")).ok, false, "nothing to read before start");
+    assert.equal((await f.request("capture.start", { ...captureRequest, fps: 1000 })).ok, false);
+    const started = await f.request("capture.start", captureRequest);
+    assert.equal(started.ok, true);
+    assert.deepEqual((started.result as { codec: string }).codec, "avc1.640028");
+    assert.equal((await f.request("capture.start", captureRequest)).ok, false, "one capture at a time");
+    assert.deepEqual((await f.request("capture.read")).result, { key: true, bytes: new Uint8Array([1]) });
+    assert.deepEqual((await f.request("capture.read")).result, { key: false, bytes: new Uint8Array([2]) });
+    assert.equal((await f.request("capture.key")).ok, true);
+    assert.equal(((await f.request("capture.stats")).result as { source: string }).source, "1920x1080");
+    assert.equal((await f.request("capture.stop")).ok, true);
+    assert.equal((await f.request("capture.key")).ok, false, "stopped");
+    assert.equal((await f.request("capture.start", captureRequest)).ok, true, "can start again");
+    await f.host.close();
+    assert.deepEqual(log, ["start:window", "key", "close", "start:window", "close"]);
+  } finally { await f.host.close(); f.port.close(); }
+});
+
+test("a capture that finishes starting after the panel closed is stopped at once", async () => {
+  const log: string[] = [];
+  let finish!: (c: PanelCapture) => void;
+  let begun!: () => void;
+  const started = new Promise<void>((resolve) => { begun = resolve; });
+  const f = fixture(undefined, undefined, undefined, false, undefined, () => {
+    begun();
+    return new Promise((resolve) => { finish = resolve; });
+  });
+  try {
+    f.port.postMessage({ version: 1, id: 100, method: "capture.start", params: captureRequest });
+    await started;
+    const closing = f.host.close();
+    finish(fakeCapture(log));
+    await closing;
+    assert.deepEqual(log, ["close"]);
   } finally { await f.host.close(); f.port.close(); }
 });

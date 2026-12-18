@@ -1,5 +1,6 @@
 <script module lang="ts">
   let videoClaimed = false;
+  let captureClaimed = false;
 </script>
 
 <script lang="ts">
@@ -12,6 +13,7 @@
   import type { InstalledMod, InstalledMods } from "#core/mod/installed.ts";
   import { app } from "#web/app.svelte.ts";
   import { installedPanelAsset, PanelHost, PanelPreferences, type PanelOperations } from "#web/panel-host.ts";
+  import { startDisplayCapture } from "#web/panel-capture.ts";
   import { panelDocument, panelHeight } from "#web/panel-frame.ts";
   import type { Manifest } from "#core/mod/manifest.ts";
   import appCss from "../../app.css?inline";
@@ -218,6 +220,23 @@
             },
           };
         } catch (e) { videoClaimed = false; throw e; }
+      },
+      startCapture: async (options) => {
+        current();
+        if (captureClaimed) throw new Error("another panel is sharing the screen");
+        captureClaimed = true;
+        try {
+          const capture = await startDisplayCapture(options);
+          let closed = false;
+          return {
+            info: capture.info, read: capture.read, key: capture.key, stats: capture.stats,
+            close: async () => {
+              if (closed) return;
+              closed = true;
+              try { await capture.close(); } finally { captureClaimed = false; }
+            },
+          };
+        } catch (e) { captureClaimed = false; throw e; }
       },
     };
   }

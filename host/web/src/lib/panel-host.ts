@@ -8,6 +8,55 @@ export interface PanelVideo {
   close(): Promise<void>;
 }
 
+/** What the browser's share picker offers first; the user can still pick another kind. */
+export type CaptureSurface = "monitor" | "window" | "browser";
+
+/** One encoder configuration a panel asks for; the host adds the frame size and realtime mode. */
+export interface CaptureEncoder {
+  codec: string;
+  bitrate: number;
+  framerate: number;
+  bitrateMode: "constant" | "variable";
+  hardwareAcceleration: "prefer-hardware" | "prefer-software" | "no-preference";
+}
+
+export interface CaptureOptions {
+  surface: CaptureSurface;
+  width: number;
+  height: number;
+  fps: number;
+  gop: number;                  // frames between periodic keyframes
+  encoders: CaptureEncoder[];   // tried in order; the first that encodes a test frame is used
+}
+
+export interface CaptureStarted {
+  encoder: number;              // index into CaptureOptions.encoders
+  failures: string[];           // why the ones before it did not start
+  codec: string;                // from the encoder's first output
+  width: number;
+  height: number;
+}
+
+export interface CaptureChunk { key: boolean; bytes: Uint8Array }
+
+export interface CaptureStats {
+  captureFps: number;
+  trackFps: number | null;
+  source: string;               // captured size before scaling, "2560x1440"
+  encDropped: number;           // frames not encoded since the last stats call (encoder or reader busy)
+  encodeP50: number;            // ms
+}
+
+/** A screen capture the host runs for a panel: browsers refuse capture in the panel's
+ *  opaque-origin frame, so the host captures, scales and encodes, and the panel gets the chunks. */
+export interface PanelCapture {
+  readonly info: CaptureStarted;
+  read(): Promise<CaptureChunk>;
+  key(): void;
+  stats(): CaptureStats;
+  close(): Promise<void>;
+}
+
 export interface PanelOperations {
   readAsset(path: string): Promise<Uint8Array>;
   getStatus(): Promise<{ installed: boolean; version: string; running: boolean }>;
@@ -22,6 +71,7 @@ export interface PanelOperations {
   requestRestart(): Promise<boolean>;
   launch(index: number, args: string[]): Promise<void>;
   openVideo(): Promise<PanelVideo>;
+  startCapture(options: CaptureOptions): Promise<PanelCapture>;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -67,6 +117,32 @@ export class PanelPreferences {
   }
 }
 
+const MAX_ENCODERS = 16;
+const SURFACES: readonly CaptureSurface[] = ["monitor", "window", "browser"];
+const int = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= min && value <= max;
+
+/** A panel's capture request, checked and copied field by field. */
+export function captureOptions(params: Record<string, unknown>): CaptureOptions {
+  const { surface, width, height, fps, gop, encoders } = params;
+  if (typeof surface !== "string" || !SURFACES.includes(surface as CaptureSurface)) throw new Error("invalid capture surface");
+  if (!int(width, 16, 3840) || !int(height, 16, 2160) || width % 2 || height % 2) throw new Error("invalid capture size");
+  if (!int(fps, 1, 240) || !int(gop, 1, 100_000)) throw new Error("invalid capture rate");
+  if (!Array.isArray(encoders) || !encoders.length || encoders.length > MAX_ENCODERS) throw new Error("invalid capture encoders");
+  return {
+    surface: surface as CaptureSurface, width, height, fps, gop,
+    encoders: encoders.map((e: unknown): CaptureEncoder => {
+      if (!isRecord(e) || typeof e.codec !== "string" || !/^(avc1|hvc1|hev1)\.[A-Za-z0-9.]{1,40}$/.test(e.codec) ||
+          !int(e.bitrate, 100_000, 200_000_000) || !int(e.framerate, 1, 240) ||
+          (e.bitrateMode !== "constant" && e.bitrateMode !== "variable") ||
+          !["prefer-hardware", "prefer-software", "no-preference"].includes(e.hardwareAcceleration as string))
+        throw new Error("invalid capture encoder");
+      return { codec: e.codec, bitrate: e.bitrate, framerate: e.framerate, bitrateMode: e.bitrateMode,
+        hardwareAcceleration: e.hardwareAcceleration as CaptureEncoder["hardwareAcceleration"] };
+    }),
+  };
+}
+
 export function installedPanelAsset(id: string, files: FileEntry[], path: string): FileEntry | undefined {
   if (!path.startsWith("assets/") || path.length > device.limits.max_path ||
       !/^[A-Za-z0-9._/-]+$/.test(path) ||
@@ -87,6 +163,10 @@ export class PanelSession {
   private closing: Promise<void> | null = null;
   private videoReading = false;
   private videoWriting = false;
+  private capture: PanelCapture | null = null;
+  private captureStarting: Promise<unknown> | null = null;
+  private captureCancel = false;
+  private captureReading = false;
 
   constructor(
     private readonly manifest: Manifest,
@@ -108,7 +188,7 @@ export class PanelSession {
   async request(method: string, params: unknown): Promise<unknown> {
     // a panel's teardown may still close its video after the session ended; everything else is refused
     if (this.closed) {
-      if (method === "video.close") return null;
+      if (method === "video.close" || method === "capture.stop") return null;
       throw new Error("panel closed");
     }
     if (!isRecord(params)) throw new Error("invalid request parameters");
@@ -214,6 +294,37 @@ export class PanelSession {
       case "video.close":
         await this.stopVideo();
         return null;
+      case "capture.start": {
+        if (this.capture || this.captureStarting) throw new Error("capture already running");
+        const options = captureOptions(params);
+        // no await before the host's share picker: it needs the click's user activation
+        const starting = this.ops.startCapture(options);
+        this.captureStarting = starting;
+        try {
+          const capture = await starting;
+          if (this.closed || this.captureCancel) { await capture.close(); throw new Error("capture cancelled"); }
+          this.capture = capture;
+          return capture.info;
+        } finally { this.captureStarting = null; }
+      }
+      case "capture.read": {
+        if (!this.capture || this.captureReading) throw new Error("capture not running or read pending");
+        this.captureReading = true;
+        try {
+          const chunk = await this.capture.read();
+          return { key: chunk.key, bytes: chunk.bytes };
+        } finally { this.captureReading = false; }
+      }
+      case "capture.key":
+        if (!this.capture) throw new Error("capture not running");
+        this.capture.key();
+        return null;
+      case "capture.stats":
+        if (!this.capture) throw new Error("capture not running");
+        return this.capture.stats();
+      case "capture.stop":
+        await this.stopCapture();
+        return null;
       default:
         throw new Error("unknown panel operation");
     }
@@ -241,10 +352,20 @@ export class PanelSession {
     });
   }
 
+  private async stopCapture(): Promise<void> {
+    this.captureCancel = true;
+    try {
+      await this.captureStarting?.catch(() => {});
+      const capture = this.capture;
+      this.capture = null;
+      await capture?.close();
+    } finally { this.captureCancel = false; }
+  }
+
   close(): Promise<void> {
     if (this.closing) return this.closing;
     this.closed = true;
-    this.closing = this.stopVideo();
+    this.closing = Promise.all([this.stopVideo(), this.stopCapture()]).then(() => {});
     return this.closing;
   }
 }
@@ -289,6 +410,10 @@ export class PanelHost {
         if (result instanceof Uint8Array) {
           const bytes = new Uint8Array(result);
           this.port.postMessage({ version: 1, id, ok: true, result: bytes }, [bytes.buffer]);
+        } else if (isRecord(result) && result.bytes instanceof Uint8Array) {
+          // a capture chunk: moved, not copied (tens of megabits a second)
+          const bytes = new Uint8Array(result.bytes);
+          this.port.postMessage({ version: 1, id, ok: true, result: { ...result, bytes } }, [bytes.buffer]);
         } else this.port.postMessage({ version: 1, id, ok: true, result });
       }
     } catch (error) {
