@@ -3,9 +3,9 @@
   "sdk": "^1.1.0",
   "id": "screencast",
   "name": "Screen Cast",
-  "version": "0.4.0",
-  "summary": "Watch the drone's video on a PC over USB or the network.",
-  "description": "Sends the goggles' own H.264 liveview stream (drone video and OSD), or the drone's camera picture as raw NV12 frames without OSD, to a PC, to watch or record it: over the tinkerglass USB video interface, or over the network while the Network mod's link is up (switch Network on first; Screen Cast does not start it). The network stream has no password or encryption: anyone on that network can watch it. It reads the streams from DJI's media data service as a receiver, and never writes to DJI's files. Start it with tg screencast (tg screencast --serve for the network) or from this panel; the menu entry starts it and, started again, stops it. It shares the USB video interface with PC Display: one of them at a time.",
+  "version": "0.5.0",
+  "summary": "Watch the drone's video on a PC over USB or the network, or in a phone's browser.",
+  "description": "Sends the goggles' own H.264 liveview stream (drone video and OSD), or the drone's camera picture as raw NV12 frames without OSD, to a PC, to watch or record it: over the tinkerglass USB video interface, or over the network while the Network mod's link is up (switch Network on first; Screen Cast does not start it). Over the network a browser can play it too: open the goggles' address (http://192.168.4.1 on their hotspot) on a phone or PC, nothing to install. The network stream has no password or encryption: anyone on that network can watch it. It reads the streams from DJI's media data service as a receiver, and never writes to DJI's files. Start it with tg screencast (tg screencast --serve for the network) or from this panel; the menu entry starts it and, started again, stops it. It shares the USB video interface with PC Display: one of them at a time.",
   "authors": ["rodrigoniebla-cyber"],
   "license": "AGPL-3.0-or-later",
   "links": {
@@ -15,17 +15,17 @@
   "requires": { "network": "^0.3.0 || ^0.4.0" },
   "default": false,
   "maturity": "beta",
-  "capabilities": ["subscribes to DJI's liveview and wireless-decoder media data channels while a PC watches (H.264 and drone sources)", "the USB video interface (one program at a time)", "reads the Network mod's link status and address", "a TCP port on the Network link's address with no password, and a UDP discovery port that answers only on that link"],
+  "capabilities": ["subscribes to DJI's liveview and wireless-decoder media data channels while a PC watches (H.264 and drone sources)", "the USB video interface (one program at a time)", "reads the Network mod's link status and address", "a TCP port on the Network link's address with no password, and a UDP discovery port that answers only on that link", "an HTTP port (80) on the Network link's address with the player page and the stream over a WebSocket, no password"],
   "build": {
     "bins": {
       "screencast_bridge": {
-        "src": ["bridge/screencast_bridge.c", "bridge/liveview.c", "bridge/drone.c", "bridge/mdc.c", "bridge/net.c", "bridge/net_ask.c"],
+        "src": ["bridge/screencast_bridge.c", "bridge/liveview.c", "bridge/drone.c", "bridge/mdc.c", "bridge/net.c", "bridge/net_ask.c", "bridge/web.c", "bridge/fmp4.c"],
         "use": ["usbvideo"],
         "libs": ["dl", "m"]
       }
     }
   },
-  "assets": ["assets/icon.rgba"],
+  "assets": ["assets/icon.rgba", "assets/player.html"],
   "menu": [
     { "label": "Screen Cast", "subtitle": "Stream to a PC over USB or the network (see Network)", "icon": "assets/icon.rgba",
       "run": "screencast_bridge", "args": [], "priority": 250, "kind": "toggle", "state": "screencast/status" }
@@ -33,7 +33,9 @@
   "config": {
     "port": { "type": "string", "label": "Stream port", "default": "47800", "live": true, "help": "TCP port of the stream on the network link, 1 to 65535. An active bridge switches listeners without interrupting its viewer." },
     "discovery": { "type": "bool", "label": "Answer discovery", "default": true, "live": true, "help": "Answer tg screencast --discover on the network link. Takes effect without restarting the bridge." },
-    "discovery_port": { "type": "string", "label": "Discovery port", "default": "47801", "live": true, "help": "UDP port, 1 to 65535. For a non-default port use tg screencast --discover --discovery-port=PORT." }
+    "discovery_port": { "type": "string", "label": "Discovery port", "default": "47801", "live": true, "help": "UDP port, 1 to 65535. For a non-default port use tg screencast --discover --discovery-port=PORT." },
+    "web": { "type": "bool", "label": "Browser player", "default": true, "live": true, "help": "A page at the goggles' address on the network link that plays the liveview in any browser with Media Source Extensions (iPhone: iOS 17.1 or later). One viewer at a time, as for a PC." },
+    "web_port": { "type": "string", "label": "Browser player port", "default": "80", "live": true, "help": "TCP port of the page, 1 to 65535. With 80 the address alone opens it; if the goggles refuse a port below 1024, the page takes 8080, and the goggles' Screen Cast page shows the address." }
   },
   "home": {
     "order": 20, "glyph": "cast", "idle": "Off", "hint": "Switch it on to stream to a PC", "card": true,

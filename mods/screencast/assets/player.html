@@ -1,0 +1,157 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Screen Cast's browser player, served by the bridge at / on the Network link's address (bridge/web.c). It plays
+     the liveview over a WebSocket (contract.json web.path) with Media Source Extensions: a text message with the
+     codec, then binary messages whose first byte says what follows: 1 init segment, 2 key frame, 3 other frame. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Screen Cast</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font: 15px/1.4 system-ui, sans-serif; overflow: hidden; }
+  #stage { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; background: #000; }
+  video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  #note { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 80%; padding: 12px 16px;
+    border-radius: 10px; background: rgba(20, 20, 20, .85); text-align: center; }
+  #note:empty { display: none; }
+  #bar { position: absolute; right: max(10px, env(safe-area-inset-right)); bottom: max(10px, env(safe-area-inset-bottom));
+    display: flex; gap: 8px; align-items: center; opacity: .75; }
+  #info { font-size: 12px; color: #aaa; }
+  button { font: inherit; color: #eee; background: rgba(40, 40, 40, .85); border: 1px solid #555; border-radius: 8px; padding: 6px 12px; }
+  #play { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); font-size: 18px; padding: 12px 22px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="video" muted playsinline autoplay disableremoteplayback></video>
+  <div id="note">Connecting…</div>
+  <button id="play" hidden>Tap to play</button>
+  <div id="bar"><span id="info"></span><button id="full">Full screen</button></div>
+</div>
+<script>
+"use strict";
+const video = document.getElementById("video"), note = document.getElementById("note");
+const play = document.getElementById("play"), info = document.getElementById("info");
+const MS = window.MediaSource || window.ManagedMediaSource;
+const LIVE_LAG = 0.5, KEEP_S = 6, QUEUE_MAX = 90;
+let ws = null, ms = null, sb = null, url = "", queue = [], waitKey = false, retry = null, size = "", hiddenTimer = null;
+
+function say(text) { note.textContent = text; }
+
+/* the codec as the browser takes it: the stream's own, else the same profile at a lower level (the goggles declare
+   5.2 for 1080p at 60 a second, which fits 4.2) */
+function pickType(codec) {
+  const t = (c) => `video/mp4; codecs="${c}"`;
+  if (MS.isTypeSupported(t(codec))) return t(codec);
+  const head = codec.slice(0, 9);
+  for (const level of ["33", "32", "2a", "29", "28"]) if (MS.isTypeSupported(t(head + level))) return t(head + level);
+  return null;
+}
+
+function append() {
+  if (!sb || sb.updating || !queue.length) return;
+  const item = queue.shift();
+  try { sb.appendBuffer(item.data); } catch (e) { restart(`The browser stopped taking the stream (${e.name}): starting again`); }
+}
+
+function trim() {
+  if (!sb || sb.updating || !sb.buffered.length) return;
+  const start = sb.buffered.start(0), now = video.currentTime;
+  if (now - start > KEEP_S * 2) try { sb.remove(start, now - KEEP_S); } catch {}
+}
+
+/* keep at the live edge: a gentle catch-up when a little behind, a jump when far behind or before the buffered range */
+function follow() {
+  if (!sb || !sb.buffered.length) return;
+  const r = sb.buffered, end = r.end(r.length - 1), lag = end - video.currentTime;
+  if (lag > LIVE_LAG || video.currentTime < r.start(r.length - 1)) video.currentTime = Math.max(r.start(r.length - 1), end - 0.05);
+  else video.playbackRate = lag > 0.15 ? 1.1 : 1;
+  info.textContent = `${size} · ${Math.max(0, lag).toFixed(2)} s behind`;
+  if (video.paused && play.hidden) video.play().catch(() => { play.hidden = false; });
+  trim();
+}
+
+function teardown() {
+  if (ws) { ws.onclose = ws.onerror = ws.onmessage = null; try { ws.close(); } catch {} }
+  ws = null; sb = null; queue = []; waitKey = false;
+  if (url) { video.removeAttribute("src"); video.load(); URL.revokeObjectURL(url); url = ""; }
+  ms = null;
+  info.textContent = "";
+}
+
+function restart(text, ms_ = 2000) {
+  teardown();
+  say(text);
+  clearTimeout(retry);
+  retry = setTimeout(connect, ms_);
+}
+
+function start(meta) {
+  const type = pickType(meta.codec);
+  if (!type) { restart(`This browser cannot play the stream (${meta.codec}).`, 10000); return; }
+  size = `${meta.width}×${meta.height}`;
+  ms = new MS();
+  if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) video.disableRemotePlayback = true;
+  url = URL.createObjectURL(ms);
+  video.src = url;
+  ms.addEventListener("sourceopen", () => {
+    try { sb = ms.addSourceBuffer(type); } catch (e) { restart(`This browser cannot play the stream (${e.name}).`, 10000); return; }
+    sb.mode = "segments";
+    sb.addEventListener("updateend", append);
+    sb.addEventListener("error", () => restart("The browser could not decode the stream: starting again"));
+    append();
+  }, { once: true });
+}
+
+function connect() {
+  teardown();
+  if (!MS) { say("This browser cannot play the stream: it has no Media Source Extensions (on an iPhone, iOS 17.1 or later)."); return; }
+  say("Connecting…");
+  ws = new WebSocket(`ws://${location.host}/live`);
+  ws.binaryType = "arraybuffer";
+  let ended = "";
+  ws.onopen = () => say("Waiting for the video…");
+  ws.onmessage = (e) => {
+    if (typeof e.data === "string") {
+      const m = JSON.parse(e.data);
+      if (m.codec) start(m);
+      else if (m.text) ended = m.text[0].toUpperCase() + m.text.slice(1) + (m.state === "busy" ? ". Trying again…" : ".");
+      return;
+    }
+    const kind = new Uint8Array(e.data, 0, 1)[0], data = new Uint8Array(e.data, 1);
+    /* a browser that falls behind drops what waits and goes on at the next key frame */
+    if (queue.length > QUEUE_MAX) { queue = queue.filter((i) => i.kind === 1); waitKey = true; }
+    if (kind === 2) waitKey = false;
+    if (kind === 3 && waitKey) return;
+    queue.push({ kind, data });
+    append();
+  };
+  ws.onclose = (e) => restart(ended || (e.reason ? `The cast ended: ${e.reason}. Trying again…` : "Lost the goggles. Trying again…"),
+    ended || e.code === 1013 ? 5000 : 2000);
+}
+
+video.addEventListener("playing", () => { say(""); play.hidden = true; });
+video.addEventListener("error", () => { if (ms) restart("The browser could not decode the stream: starting again"); });
+video.addEventListener("waiting", () => { if (sb) say("Waiting for the video…"); });
+play.addEventListener("click", () => { play.hidden = true; video.play().catch(() => { play.hidden = false; }); });
+document.getElementById("full").addEventListener("click", () => {
+  const stage = document.getElementById("stage");
+  if (document.fullscreenElement) document.exitFullscreen();
+  else if (stage.requestFullscreen) stage.requestFullscreen().catch(() => {});
+  else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+});
+/* a page in the background lets another viewer have the stream after a while; back in front it reconnects */
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(hiddenTimer);
+  if (document.hidden) hiddenTimer = setTimeout(() => { clearTimeout(retry); teardown(); say("Paused while in the background."); }, 10000);
+  else if (!ws) { clearTimeout(retry); connect(); }
+});
+setInterval(follow, 250);
+connect();
+</script>
+</body>
+</html>

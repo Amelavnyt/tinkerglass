@@ -13,7 +13,8 @@ import type { Pipe } from "../../../host/core/src/link.ts";
 import { broadcastAddresses, parseReply, sweepAddresses } from "../../../host/cli/src/discover.ts";
 import { parseEndpoint } from "../../../host/cli/src/screencast.ts";
 import { device } from "../../../host/core/src/contract.ts";
-import { DEFAULTS, portError } from "../web/settings.ts";
+import { DEFAULTS, playerUrl, portError } from "../web/settings.ts";
+import own from "../contract.json" with { type: "json" };
 import { startCast, type CastOptions } from "../web/cast.ts";
 import { Health } from "../web/health.ts";
 import { PIXFMT, VERSION } from "../web/wire.ts";
@@ -166,7 +167,12 @@ test("startCast needs a USB device or a pipe", async () => {
 });
 
 test("CLI/manifest port defaults match the device listeners", () => {
-  assert.deepEqual(DEFAULTS, { port: device.screencast_net.port, discoveryPort: device.screencast_net.discovery_port });
+  assert.deepEqual(DEFAULTS, { port: device.screencast_net.port, discoveryPort: device.screencast_net.discovery_port, webPort: own.web.port });
+});
+
+test("the browser player's address: the address alone on port 80", () => {
+  assert.equal(playerUrl("192.168.4.1", 80), "http://192.168.4.1");
+  assert.equal(playerUrl("10.0.0.7", 8080), "http://10.0.0.7:8080");
 });
 
 test("--host takes HOST or HOST:PORT", () => {

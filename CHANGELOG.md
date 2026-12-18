@@ -24,6 +24,16 @@ Newest first.
 - An install or update that writes `/vendor` refuses a battery below 20 % that is not charging
   (`--ignore-battery` overrides; uninstall and RAM installs only warn).
 
+### Added
+
+- Screen Cast 0.5.0: a browser player. With Network and Screen Cast on, `http://192.168.4.1` on the
+  goggles' hotspot (or the goggles' address on a joined network) plays the liveview in a phone's or
+  PC's browser, nothing installed: the bridge serves one page and sends the H.264 stream over a
+  WebSocket as fragmented MP4 for Media Source Extensions. One viewer at a time, a PC or a browser;
+  no password of its own (the network's is the gate), a `Host` and `Origin` check against other
+  sites. Settings `web` (on) and `web_port` (80; if the goggles refuse a port below 1024, the page
+  takes 8080 and the goggles' Screen Cast page shows the address).
+
 ### Changed
 
 - PC Display 0.6.0: the bridge asks the PC for a keyframe when it needs one (`KeyRequest`); the web

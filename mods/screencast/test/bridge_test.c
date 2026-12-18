@@ -26,7 +26,45 @@ static int g_restarts;
 static uint32_t g_au_n;
 
 int liveview_open(char *why, size_t n) { (void)why; (void)n; return 0; }
+
+/* TG_TEST_H264: an Annex-B recording with an access unit delimiter in front of each access unit, played at 30 a
+ * second from the start again at its end, as the liveview channel would deliver it (test/fixtures/liveview.h264) */
+static uint8_t *g_rec;
+static size_t g_rec_n, g_rec_at;
+static uint64_t g_rec_due;
+static int recorded(au_t *out, int ms) {
+    if (!g_rec) {
+        FILE *f = fopen(getenv("TG_TEST_H264"), "rb");
+        if (!f || fseek(f, 0, SEEK_END) < 0) return -1;
+        long size = ftell(f);
+        rewind(f);
+        g_rec = malloc(size > 0 ? (size_t)size : 1);
+        g_rec_n = fread(g_rec, 1, size > 0 ? (size_t)size : 0, f);
+        fclose(f);
+    }
+    uint64_t t = now_us();
+    if (t < g_rec_due) {
+        uint64_t wait = g_rec_due - t;
+        usleep((useconds_t)(wait < (uint64_t)ms * 1000 ? wait : (uint64_t)ms * 1000));
+        if (now_us() < g_rec_due) return 0;
+    }
+    g_rec_due = (g_rec_due ? g_rec_due : now_us()) + 33333;
+    if (g_rec_at >= g_rec_n) g_rec_at = 0;
+    size_t s = g_rec_at, e = s + 4;
+    while (e + 5 <= g_rec_n && memcmp(g_rec + e, "\0\0\0\1\x09", 5)) e++;
+    if (e + 5 > g_rec_n) e = g_rec_n;
+    g_rec_at = e;
+    out->n = e - s;
+    out->data = malloc(out->n);
+    memcpy(out->data, g_rec + s, out->n);
+    out->pts_us = now_us();
+    out->key = memmem(out->data, out->n, "\0\0\0\1\x67", 5) != NULL;
+    g_au_n++;
+    return 1;
+}
+
 int liveview_next(au_t *out, int ms) {
+    if (getenv("TG_TEST_H264")) return recorded(out, ms);
     usleep((useconds_t)(ms < 5 ? ms : 5) * 1000);
     static const uint8_t key[] = { 0, 0, 0, 1, 0x67, 1, 2, 3 };
     out->data = malloc(sizeof key);
