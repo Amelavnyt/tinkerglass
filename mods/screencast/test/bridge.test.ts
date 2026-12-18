@@ -1,6 +1,6 @@
 // The goggles-side bridge's session (bridge/screencast_bridge.c) with fake sources over a socketpair.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createSocket } from "node:dgram";
 import { once } from "node:events";
 import { copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as pause } from "node:timers/promises";
 import { hello, Reader } from "../web/wire.ts";
+import own from "../contract.json" with { type: "json" };
 import { device } from "../../../host/core/src/contract.ts";
 import { linuxC } from "../../../host/testing.ts";
 import { tmpDir } from "../../../host/leftovers.ts";
@@ -18,12 +19,16 @@ const { after, before, test } = linuxC;
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(HERE, "../../..");
 const TMP = tmpDir("screencast-bridge-");
-const BIN = join(TMP, "bridge");
+/* as installed: the page is found beside bin/ */
+const BIN = join(TMP, "bin/bridge");
 const DRONE = join(TMP, "drone");
 before(() => {
   const cc = ["-O1", "-Wall", "-Wextra", "-Werror", "-std=gnu11", "-pthread", "-I", resolve(HERE, "../bridge"),
-    "-I", join(ROOT, "device/lib/usbvideo"), "-I", join(ROOT, "device/sdk")];
-  execFileSync("cc", [...cc, "-o", BIN, resolve(HERE, "bridge_test.c"), resolve(HERE, "../bridge/net.c"), resolve(HERE, "../bridge/net_ask.c")]);
+    "-I", resolve(HERE, "../gen"), "-I", join(ROOT, "device/lib/usbvideo"), "-I", join(ROOT, "device/sdk")];
+  mkdirSync(join(TMP, "bin"), { recursive: true });
+  mkdirSync(join(TMP, "assets"), { recursive: true });
+  copyFileSync(resolve(HERE, "../assets/player.html"), join(TMP, "assets/player.html"));
+  execFileSync("cc", [...cc, "-o", BIN, resolve(HERE, "bridge_test.c"), ...["net.c", "net_ask.c", "web.c", "fmp4.c"].map((f) => resolve(HERE, "../bridge", f))]);
   execFileSync("cc", [...cc, "-o", DRONE, resolve(HERE, "drone_test.c")]);
 });
 after(() => rmSync(TMP, { recursive: true, force: true }));
@@ -63,8 +68,10 @@ esac\n`, { mode: 0o700 });
     dir, env, log, ready, logText,
     /** the Home status file, "" when there is none */
     status: () => (existsSync(join(dir, "status")) ? readFileSync(join(dir, "status"), "utf8") : ""),
-    save: (port: number, discovery: number | null) => {
-      writeFileSync(conf + ".tmp", `port=${port}\ndiscovery=${Number(discovery !== null)}\ndiscovery_port=${discovery ?? 1}\n`);
+    /** web: the browser player's port, null for none (port 80 binds only as root: the tests do not depend on it) */
+    save: (port: number, discovery: number | null, web: number | null = null) => {
+      writeFileSync(conf + ".tmp", `port=${port}\ndiscovery=${Number(discovery !== null)}\ndiscovery_port=${discovery ?? 1}\n` +
+        `web=${Number(web !== null)}\nweb_port=${web ?? 1}\n`);
       renameSync(conf + ".tmp", conf);
     },
     /** a tap in the menu */
@@ -85,7 +92,7 @@ esac\n`, { mode: 0o700 });
 test("an empty port is the default without a log line; a bad one is logged", { timeout: 20000 }, async () => {
   for (const [value, logged] of [["", false], ["abc", true]] as const) {
     const g = goggles();
-    writeFileSync(join(g.dir, "screencast.conf"), `port=${value}\ndiscovery=0\n`);
+    writeFileSync(join(g.dir, "screencast.conf"), `port=${value}\ndiscovery=0\nweb=0\n`);
     const bridge = g.tap();
     const exited = once(bridge, "exit");
     try {
@@ -442,6 +449,159 @@ test("a session process that survives SIGKILL keeps the bridge, and the rest of 
   } finally {
     viewer?.destroy();
     if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill("SIGKILL");
+    await exited;
+  }
+});
+
+/* ---- the browser player ---- */
+
+const FIXTURE = resolve(HERE, "fixtures/liveview.h264");   // 320x180 High, 30 frames, an IDR every 15, AUDs
+
+/** a raw HTTP exchange: the bridge's whole answer to text */
+async function raw(port: number, text: string): Promise<string> {
+  const s = connect(port, loop);
+  const chunks: Buffer[] = [];
+  s.on("data", (b: Buffer) => chunks.push(b));
+  await once(s, "connect");
+  s.write(text);
+  await once(s, "close");
+  return Buffer.concat(chunks).toString("latin1");
+}
+
+type Note = { codec?: string; width?: number; height?: number; state?: string; text?: string };
+/** one browser on /live: its text messages parsed, its binary ones as they came */
+function browser(port: number) {
+  const ws = new WebSocket(`ws://${loop}:${port}/live`);
+  ws.binaryType = "arraybuffer";
+  const notes: Note[] = [], segments: Uint8Array[] = [];
+  let ended: { code: number; reason: string } | null = null;
+  ws.onmessage = (e) => { if (typeof e.data === "string") notes.push(JSON.parse(e.data) as Note); else segments.push(new Uint8Array(e.data as ArrayBuffer)); };
+  const closed = new Promise<{ code: number; reason: string }>((ok) => { ws.onclose = (e) => { ended = { code: e.code, reason: e.reason }; ok(ended); }; });
+  return { ws, notes, segments, closed, ended: () => ended };
+}
+
+const u32 = (b: Uint8Array, at: number) => new DataView(b.buffer, b.byteOffset + at, 4).getUint32(0);
+const tag = (b: Uint8Array, at: number) => String.fromCharCode(...b.subarray(at + 4, at + 8));
+
+test("a browser gets the page, plays the liveview as fragmented MP4, and waits its turn", { timeout: 30000 }, async () => {
+  const [port, web] = await freePorts(2);
+  const g = goggles();
+  g.save(port, null, web);
+  const bridge = spawn(BIN, ["--serve"], { env: { ...g.env, TG_LAUNCHED_BY: "menu", TG_TEST_H264: FIXTURE }, stdio: "ignore" });
+  const exited = once(bridge, "exit");
+  const host = `${loop}:${web}`;
+  try {
+    await g.until("startup", () => existsSync(g.ready) && g.logText().includes(`the browser player on http://${host}/`));
+    await g.until("Home: the page's address", () => g.status().includes(`detail=Open http://${host} in a browser, or ${loop}:${port}\n`));
+    const page = await fetch(`http://${host}/`);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get("content-type") ?? "", /^text\/html/);
+    assert.match(page.headers.get("content-security-policy") ?? "", /default-src 'none'.*; connect-src ws:\/\/127\.0\.0\.1:\d+;/);
+    const html = await page.text();
+    assert.ok(html.includes("<video") && html.includes("/live"), "the player from assets/");
+    // refused: what is not a request, another method or path, a name that resolves here, another site's page
+    const ws = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n";
+    assert.match(await raw(web, "nonsense\r\n\r\n"), /^HTTP\/1\.1 400 /);
+    assert.match(await raw(web, `POST / HTTP/1.1\r\nHost: ${host}\r\nContent-Length: 0\r\n\r\n`), /^HTTP\/1\.1 405 /);
+    assert.match(await raw(web, `GET /nope HTTP/1.1\r\nHost: ${host}\r\n\r\n`), /^HTTP\/1\.1 404 /);
+    assert.match(await raw(web, "GET / HTTP/1.1\r\nHost: rebound.example\r\n\r\n"), /^HTTP\/1\.1 403 /);
+    assert.match(await raw(web, `GET /live HTTP/1.1\r\nHost: ${host}\r\nOrigin: http://another.example\r\n${ws}\r\n`), /^HTTP\/1\.1 403 /);
+    assert.match(await raw(web, `GET /live HTTP/1.1\r\nHost: ${host}\r\n\r\n`), /^HTTP\/1\.1 400 /);
+    // the stream: its codec, an init segment, then a fragment per frame, the first a key frame
+    const a = browser(web);
+    await g.until("frames", () => a.segments.length > 32, 8000);
+    assert.deepEqual(a.notes[0], { codec: "avc1.64000d", width: 320, height: 180 });
+    const [init, ...frames] = a.segments;
+    assert.equal(init[0], 1);
+    assert.deepEqual([tag(init, 1), tag(init, 1 + u32(init, 1))], ["ftyp", "moov"]);
+    assert.equal(u32(init, 1) + u32(init, 1 + u32(init, 1)), init.length - 1, "ftyp and moov, nothing else");
+    assert.deepEqual(frames.slice(0, 17).map((f) => f[0]), [2, ...Array(14).fill(3), 2, 3], "an IDR every 15 frames, from the first");
+    for (const [i, f] of frames.entries()) {
+      const moof = u32(f, 1);
+      assert.deepEqual([tag(f, 1), tag(f, 1 + moof)], ["moof", "mdat"]);
+      assert.equal(1 + moof + u32(f, 1 + moof), f.length);
+      assert.equal(u32(f, 1 + 20), i + 1, "mfhd: one sequence number after another");
+    }
+    await g.until("Home: a browser watches", () => g.status().includes(`viewer=${loop}\tbrowser\n`));
+    // one viewer at a time: the next is told, and closed with "try again later"
+    const b = browser(web);
+    assert.equal((await b.closed).code, 1013);
+    assert.equal(b.notes[0]?.state, "busy");
+    a.ws.close();
+    await a.closed;
+    await g.until("the first browser's session ended", () => g.logText().includes("browser session ended: the browser closed the page"));
+    const c = browser(web);
+    await g.until("the next one plays", () => c.segments.length > 2, 8000);
+    if (spawnSync("ffprobe", ["-version"]).status === 0) {
+      const mp4 = join(g.dir, "browser.mp4");
+      writeFileSync(mp4, Buffer.concat(a.segments.map((s) => s.subarray(1))));
+      const probe = spawnSync("ffprobe", ["-v", "error", "-count_frames", "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0", mp4],
+        { encoding: "utf8" });
+      assert.equal(probe.stdout.trim(), `320,180,${a.segments.length - 1}`, probe.stderr);
+    }
+    bridge.kill();
+    assert.deepEqual(await c.closed, { code: 1001, reason: "the bridge was stopped" });
+  } finally {
+    if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill();
+    await exited;
+  }
+});
+
+test("the browser player follows its settings: off, another port", { timeout: 20000 }, async () => {
+  const [port, web, next] = await freePorts(3);
+  const g = goggles();
+  g.save(port, null, web);
+  const bridge = g.tap();
+  const exited = once(bridge, "exit");
+  try {
+    await g.until("startup", () => existsSync(g.ready) && g.logText().includes(`the browser player on http://${loop}:${web}/`));
+    g.save(port, null, next);
+    await g.until("moved", () => g.logText().includes(`the browser player on http://${loop}:${next}/`));
+    assert.equal((await fetch(`http://${loop}:${next}/`)).status, 200);
+    await assert.rejects(fetch(`http://${loop}:${web}/`));
+    g.save(port, null, null);
+    await g.until("off", () => g.logText().includes("the browser player is off"));
+    await assert.rejects(fetch(`http://${loop}:${next}/`));
+    await g.until("Home: no page", () => g.status().includes(`detail=Waiting for a viewer on ${loop}:${port}\n`));
+  } finally {
+    if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill();
+    await exited;
+  }
+});
+
+// Root without CAP_NET_BIND_SERVICE stands for goggles that refuse port 80 to the bridge.
+const SETPRIV = spawnSync("setpriv", ["--version"]).status === 0 && process.getuid?.() === 0;
+const fallbackFree = async () => {
+  const s = createServer();
+  try {
+    s.listen(own.web.fallback_port, loop);
+    await once(s, "listening");
+    return true;
+  } catch {
+    return false;
+  } finally {
+    s.close();
+  }
+};
+
+test("a port below 1024 that the system refuses: the browser player takes its fallback", { timeout: 20000, skip: !SETPRIV && "needs root and setpriv" }, async (t) => {
+  if (!(await fallbackFree())) return t.skip(`port ${own.web.fallback_port} is taken`);
+  const [port] = await freePorts(1);
+  const g = goggles();
+  g.save(port, null, 80);
+  const bridge = spawn("setpriv", ["--bounding-set", "-net_bind_service", BIN, "--serve"], {
+    env: { ...g.env, TG_LAUNCHED_BY: "menu" }, stdio: "ignore",
+  });
+  const exited = once(bridge, "exit");
+  try {
+    await g.until("fallback", () => g.logText().includes(`the browser player on http://${loop}:${own.web.fallback_port}/`));
+    assert.match(g.logText(), /TCP port 80: Permission denied: the browser player takes port 8080 instead/);
+    await g.until("Home: the fallback's address", () => g.status().includes(`detail=Open http://${loop}:${own.web.fallback_port} in a browser`));
+    const page = await fetch(`http://${loop}:${own.web.fallback_port}/`);
+    assert.equal(page.status, 200);
+    await page.text();
+  } finally {
+    if (bridge.exitCode === null && bridge.signalCode === null) bridge.kill();
     await exited;
   }
 });

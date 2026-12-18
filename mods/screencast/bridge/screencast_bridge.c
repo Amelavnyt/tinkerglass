@@ -18,7 +18,9 @@
  * Network: the bridge reads the network mod's link with `network status` (net_ask.c; only the Network
  * switch starts or stops it), listens on TCP on the link's address and answers UDP discovery on its
  * interface (net.c), writes ready, and serves each connection in a process of its own, one casting
- * PC at a time, until stopped or NET_IDLE_S without a casting PC or a discovery request. The source
+ * PC at a time, until stopped or NET_IDLE_S without a casting PC or a discovery request. On a third listener
+ * (web_port) a browser gets a page and plays the liveview over a WebSocket as fragmented MP4 (web.c, fmp4.c,
+ * assets/player.html); it is a viewer like a PC, one at a time with them. The source
  * runs only while a PC is there. The bridge leaves the display
  * alone; it writes only its run dir. Wire format: bridge.h.
  */
@@ -47,10 +49,13 @@
 #include <unistd.h>
 
 #include "bridge.h"
+#include "fmp4.h"
 #include "net.h"
 #include "net_ask.h"
 #include "tg_contract.h"
+#include "tg_screencast_contract.h"
 #include "tg_status.h"
+#include "web.h"
 
 #define FIRST_CLIENT_S TG_LIMIT_SCREENCAST_FIRST_CLIENT_S      /* a PC says HELO within this, else the interface goes back */
 #define TAKEOVER_S TG_LIMIT_SCREENCAST_TAKEOVER_S              /* an older Screen Cast bridge has this long to exit */
@@ -201,6 +206,8 @@ static void put64(uint8_t *p, uint64_t v) { put32(p, (uint32_t)(v >> 32)); put32
 
 /* After a stop, the DONE that says so may still go out until then (a stop otherwise cuts every write short). */
 static uint64_t g_close_by;
+/* a stop lets the record being written finish within the same grace, so a browser still gets the close that says why */
+static int g_finish_on_stop;
 
 static int write_all(const void *data, size_t n) {
     const uint8_t *p = data;
@@ -209,7 +216,9 @@ static int write_all(const void *data, size_t n) {
         ssize_t w = send(g_cfd, p, n, MSG_NOSIGNAL | MSG_DONTWAIT);
         if (w > 0) { p += w; n -= (size_t)w; deadline = now_us() + SEND_STALL_MS * 1000ull; continue; }
         if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
-        uint64_t t = now_us(), end = g_close_by && g_close_by < deadline ? g_close_by : deadline;
+        uint64_t t = now_us();
+        if (g_exit && !g_close_by && g_finish_on_stop) g_close_by = t + CLOSE_MS * 1000ull;
+        uint64_t end = g_close_by && g_close_by < deadline ? g_close_by : deadline;
         if (t >= end || (g_exit && !g_close_by)) return -1;
         struct pollfd pf = { g_cfd, POLLOUT, 0 };
         poll(&pf, 1, (int)((end - t) / 1000) + 1);
@@ -241,6 +250,7 @@ static void send_done(const char *why) {
  * stream ended (-1) */
 static uint8_t g_rx[4096];
 static size_t g_rx_n;
+_Static_assert(sizeof g_rx >= TG_WEB_HEAD_MAX, "a browser's request head fits");
 
 static int rx_more(int ms) {
     if (g_rx_n == sizeof g_rx) return -1;
@@ -598,6 +608,233 @@ static void session(void) {
     send_done(g_exit ? "the bridge was stopped" : g_end);
 }
 
+/* ---- the browser player ------------------------------------------------------------------- */
+
+#define CAST_WEB 3                     /* g_kid_cast: a browser plays the liveview (not a wire format) */
+
+static char g_web_ip[INET_ADDRSTRLEN]; /* the address and port the browser asked, for Host and Origin */
+static int g_web_port;
+static int g_ws_closed;                /* the browser sent its close: ours answers it */
+
+static int http_send(int code, const char *reason, const char *type, const char *extra, const void *body, size_t n) {
+    char head[640];
+    int k = snprintf(head, sizeof head, "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nCache-Control: no-store\r\n"
+                     "X-Content-Type-Options: nosniff\r\nConnection: close\r\n%s\r\n", code, reason, type, n, extra ? extra : "");
+    if (k < 0 || (size_t)k >= sizeof head) return -1;
+    return write_all(head, (size_t)k) < 0 || (n && write_all(body, n) < 0) ? -1 : 0;
+}
+
+static void http_error(int code, const char *reason) {
+    http_send(code, reason, "text/plain; charset=utf-8", NULL, reason, strlen(reason));
+}
+
+/* the page beside bin/ in the mod's install: <mod>/assets/<page>; malloc'd, or NULL */
+static char *page_read(size_t *n) {
+    char exe[300], path[360];
+    ssize_t k = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (k <= 0) return NULL;
+    exe[k] = 0;
+    char *del = strstr(exe, " (deleted)");
+    if (del) *del = 0;
+    for (int up = 0; up < 2; up++) {
+        char *slash = strrchr(exe, '/');
+        if (!slash) return NULL;
+        *slash = 0;
+    }
+    snprintf(path, sizeof path, "%s/assets/%s", exe, TG_WEB_PAGE);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    char *page = malloc(TG_WEB_PAGE_MAX);
+    ssize_t r = page ? read(fd, page, TG_WEB_PAGE_MAX) : -1;
+    close(fd);
+    if (r <= 0 || r == TG_WEB_PAGE_MAX) { free(page); return NULL; }
+    *n = (size_t)r;
+    return page;
+}
+
+static int ws_send(int opcode, const void *data, size_t n) {
+    uint8_t head[10];
+    size_t k = web_ws_head(head, opcode, n);
+    if (g_broken) return -1;
+    if (write_all(head, k) < 0 || (n && write_all(data, n) < 0)) {
+        g_broken = 1;
+        return -1;
+    }
+    return 0;
+}
+
+/* a message the page shows: {"state": ..., "text": ...} */
+static void ws_note(const char *state, const char *text) {
+    char msg[400];
+    size_t k = (size_t)snprintf(msg, sizeof msg, "{\"state\":\"%s\",\"text\":\"", state);
+    for (const char *c = text; *c && k < sizeof msg - 4; c++) {
+        if (*c == '"' || *c == '\\') msg[k++] = '\\';
+        msg[k++] = (unsigned char)*c < ' ' ? ' ' : *c;
+    }
+    msg[k++] = '"';
+    msg[k++] = '}';
+    ws_send(WS_TEXT, msg, k);
+}
+
+static void ws_close(int code, const char *why) {
+    uint8_t b[125];
+    size_t n = strlen(why);
+    if (n > sizeof b - 2) n = sizeof b - 2;
+    b[0] = (uint8_t)(code >> 8);
+    b[1] = (uint8_t)code;
+    memcpy(b + 2, why, n);
+    ws_send(WS_CLOSE, b, n + 2);
+}
+
+/* what the browser sends: its close ends the session, a ping gets its pong, anything else is read past */
+static void ws_handle(void) {
+    while (rx_more(0) > 0) {}
+    for (;;) {
+        web_ws_frame_t f;
+        int r = web_ws_parse(g_rx, g_rx_n, sizeof g_rx - 14, &f);
+        if (r == 0) break;
+        if (r < 0) { end_session("the browser sent a frame a client may not"); return; }
+        if (f.opcode == WS_CLOSE) {
+            g_ws_closed = 1;
+            end_session("the browser closed the page");
+            return;
+        }
+        if (f.opcode == WS_PING && ws_send(WS_PONG, g_rx + f.head, f.len) < 0) end_session("the browser stopped reading");
+        rx_drop(f.head + f.len);
+    }
+    struct pollfd pf = { g_cfd, POLLIN, 0 };
+    if (poll(&pf, 1, 0) == 1 && rx_more(0) < 0) end_session("the browser is gone");
+}
+
+/* The liveview to a browser: an init segment, then a fragment per access unit, each a binary message whose first
+ * byte says what it is (1 init, 2 key frame, 3 other frame); a text message before the init gives the codec. */
+static void web_stream(void) {
+    char why[200] = "", text[160];
+    if (!cast_claim()) {
+        snprintf(why, sizeof why, "another viewer is watching: one at a time");
+    } else {
+        g_live_used = 1;
+        if (liveview_open(why, sizeof why) < 0) cast_release(g_slot);
+    }
+    if (why[0]) {
+        vlog("browser: %s", why);
+        ws_note(strncmp(why, "another", 7) ? "error" : "busy", why);
+        ws_close(1013, "try again later");
+        return;
+    }
+    if (g_kid_cast && g_slot >= 0) atomic_store(&g_kid_cast[g_slot], CAST_WEB);
+    vlog("casting the liveview stream to a browser");
+    const size_t cap = 1 + TG_LIMIT_LIVEVIEW_AU_MAX + TG_LIMIT_LIVEVIEW_EXTRA_MAX + 1024;
+    uint8_t *buf = malloc(cap);
+    if (!buf) end_session("out of memory");
+    fmp4_t mux;
+    memset(&mux, 0, sizeof mux);
+    int started = 0;
+    unsigned long sent = 0, dropped = 0;
+    uint64_t bytes = 0, delay = 0, report = now_us() + 5000000u;
+    lv_counters_t c;
+    while (!atomic_load(&g_stop)) {
+        ws_handle();
+        if (atomic_load(&g_stop)) break;
+        au_t au;
+        int r = liveview_next(&au, 20);
+        if (r < 0) { end_session("liveview: the media data service died"); break; }
+        if (r == 0) continue;
+        int p = au.key ? fmp4_params(&mux, au.data, au.n) : 0;
+        if (p < 0 || (p > 0 && started)) {
+            free(au.data);
+            end_session(p < 0 ? "liveview: parameter sets the player cannot read" : "the stream's format changed: the page starts again");
+            break;
+        }
+        int bad = 0;
+        if (p > 0) {
+            char codec[16];
+            h264_codec(&mux.info, codec);
+            snprintf(text, sizeof text, "{\"codec\":\"%s\",\"width\":%d,\"height\":%d}", codec, mux.info.width, mux.info.height);
+            size_t k = fmp4_init(&mux, buf + 1, cap - 1);
+            buf[0] = 1;
+            bad = !k || ws_send(WS_TEXT, text, strlen(text)) < 0 || ws_send(WS_BINARY, buf, k + 1) < 0;
+            if (mux.info.poc_type != 2)
+                vlog("browser: pic_order_cnt_type %d, frames may be reordered: the player shows them as they come", mux.info.poc_type);
+            vlog("browser: %s %dx%d", codec, mux.info.width, mux.info.height);
+            started = 1;
+        }
+        if (started && !bad) {
+            int key;
+            size_t k = fmp4_fragment(&mux, au.data, au.n, au.pts_us, TG_WEB_FRAME_HINT_US, buf + 1, cap - 1, &key);
+            buf[0] = key ? 2 : 3;
+            bad = k && ws_send(WS_BINARY, buf, k + 1) < 0;
+            if (k) { sent++; bytes += k; delay += now_us() - au.pts_us; }
+        }
+        free(au.data);
+        if (bad) { end_session("the browser stopped reading"); break; }
+        if (now_us() >= report) {
+            liveview_counters(&c);
+            vlog("browser: %lu frames, %.1f Mbit/s in 5 s, %.1f ms from the encoder to the write, %lu dropped", sent,
+                 (double)bytes * 8 / 5e6, sent ? (double)delay / (double)sent / 1000.0 : 0.0, c.dropped - dropped);
+            dropped = c.dropped;
+            sent = 0;
+            bytes = delay = 0;
+            report = now_us() + 5000000u;
+        }
+    }
+    end_session("stopped");
+    liveview_close();
+    free(buf);
+    vlog("browser session ended: %s", g_end);
+    if (g_exit && !g_close_by) g_close_by = now_us() + CLOSE_MS * 1000ull;
+    ws_close(g_exit ? 1001 : 1000, g_exit ? "the bridge was stopped" : g_end);
+}
+
+/* A connection to the web listener: the page, or the stream over a WebSocket; anything else is refused. */
+static void web_session(void) {
+    g_finish_on_stop = 1;
+    web_req_t req;
+    uint64_t deadline = now_us() + TG_WEB_HEAD_S * 1000000ull;
+    int got;
+    while (!(got = web_parse_request((const char *)g_rx, g_rx_n, &req))) {
+        uint64_t t = now_us();
+        if (t >= deadline || g_exit) return;
+        if (rx_more((int)((deadline - t) / 1000) + 1) < 0 && g_rx_n < sizeof g_rx) return;
+    }
+    if (got < 0) { http_error(400, "Bad Request"); return; }
+    rx_drop(req.head);
+    if (!web_same_origin(&req, g_web_ip, g_web_port)) {
+        vlog("browser: refused a request for host %.64s from %.80s", req.host, req.origin[0] ? req.origin : "no origin");
+        http_error(403, "Forbidden");
+        return;
+    }
+    if (strcmp(req.method, "GET")) { http_error(405, "Method Not Allowed"); return; }
+    if (!strcmp(req.path, "/") || !strcmp(req.path, "/index.html")) {
+        size_t n;
+        char *page = page_read(&n);
+        if (!page) {
+            vlog("browser: cannot read the page %s beside the program", TG_WEB_PAGE);
+            http_error(503, "Service Unavailable");
+            return;
+        }
+        /* the page reaches only its own WebSocket (Host is the link's address, checked above) */
+        char csp[300];
+        snprintf(csp, sizeof csp, "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; "
+                 "style-src 'unsafe-inline'; connect-src ws://%s; media-src blob:; img-src data:\r\n", req.host);
+        http_send(200, "OK", "text/html; charset=utf-8", csp, page, n);
+        free(page);
+        return;
+    }
+    if (strcmp(req.path, TG_WEB_PATH)) { http_error(404, "Not Found"); return; }
+    char accept[29];
+    if (!web_has_token(req.upgrade, "websocket") || !web_has_token(req.connection, "upgrade") ||
+        strcmp(req.ws_version, "13") || web_ws_accept(req.ws_key, accept) < 0) {
+        http_error(400, "Bad Request");
+        return;
+    }
+    char head[200];
+    int k = snprintf(head, sizeof head, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Accept: %s\r\n\r\n", accept);
+    if (write_all(head, (size_t)k) < 0) return;
+    web_stream();
+}
+
 /* ---- the interface ------------------------------------------------------------------------ */
 
 static char g_ready[300];
@@ -809,7 +1046,8 @@ static int kids_casting(void) {
     return n;
 }
 
-static void status_net(const char *ip, int port) {
+/* web_port: the browser player's, 0 when it has none */
+static void status_net(const char *ip, int port, int web_port) {
     char peers[TG_HOME_PEERS * 64] = "", detail[TG_STATUS_TEXT];
     size_t at = 0;
     int n = 0;
@@ -817,12 +1055,14 @@ static void status_net(const char *ip, int port) {
         int f = g_kid[i] && g_kid_cast ? atomic_load(&g_kid_cast[i]) : 0;
         if (!f) continue;
         int k = n++ < TG_HOME_PEERS ? snprintf(peers + at, sizeof peers - at, "viewer=%s\t%s\n", g_kid_addr[i],
-                                                f == SCREENCAST_PIXFMT_H264 ? "H.264" : "NV12") : 0;
+                                                f == SCREENCAST_PIXFMT_H264 ? "H.264" : f == CAST_WEB ? "browser" : "NV12") : 0;
         if (k > 0 && (size_t)k < sizeof peers - at) at += (size_t)k;
         else peers[at] = 0;
     }
     if (!n) {
-        snprintf(detail, sizeof detail, "Waiting for a viewer on %s:%d", ip, port);
+        if (web_port == 80) snprintf(detail, sizeof detail, "Open http://%s in a browser, or %s:%d", ip, ip, port);
+        else if (web_port) snprintf(detail, sizeof detail, "Open http://%s:%d in a browser, or %s:%d", ip, web_port, ip, port);
+        else snprintf(detail, sizeof detail, "Waiting for a viewer on %s:%d", ip, port);
         status_put(TG_TONE_BLUE, "LAN", detail, "On", 0, "");
         return;
     }
@@ -875,7 +1115,8 @@ static void close_stream(void) {
     }
 }
 
-static void spawn_client(int fd, int ls, int ud, const sigset_t *unblocked) {
+/* listeners: the parent's sockets, closed in the child; web: a connection to the web listener */
+static void spawn_client(int fd, int web, const int listeners[3], const sigset_t *unblocked) {
     int slot = -1;
     for (int i = 0; i < MAX_KIDS && slot < 0; i++) if (!g_kid[i]) slot = i;
     if (slot < 0) {
@@ -901,8 +1142,7 @@ static void spawn_client(int fd, int ls, int ud, const sigset_t *unblocked) {
         signal(SIGCHLD, SIG_DFL);
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() != parent) _exit(0);
-        close(ls);
-        if (ud >= 0) close(ud);
+        for (int i = 0; i < 3; i++) if (listeners[i] >= 0) close(listeners[i]);
         if (g_probe.pid && g_probe.fd >= 0) close(g_probe.fd);
         close(g_lock);
         g_slot = slot;
@@ -910,20 +1150,23 @@ static void spawn_client(int fd, int ls, int ud, const sigset_t *unblocked) {
         g_rx_n = 0;
         g_end[0] = 0;
         atomic_store(&g_stop, g_exit);
-        session();
+        if (web) web_session();
+        else session();
         cast_release(slot);
         close_stream();
         _exit(0);
     }
     close(fd);
     g_kid[slot] = pid;
-    vlog("PC connected: session process %d", (int)pid);
+    if (!web) vlog("PC connected: session process %d", (int)pid);
 }
 
 typedef struct {
     int port;
     int discovery;
     int discovery_port;
+    int web;
+    int web_port;
 } cast_cfg_t;
 
 /* an empty value is the default, quietly; any other value that is not a port keeps def and is named in bad */
@@ -941,7 +1184,7 @@ static int port_or(const char *key, const char *s, int def, char *bad, size_t n)
 /* $TG_CONFIG_FILE; a missing or malformed value keeps the default (a malformed one is logged once) */
 static void cast_config(cast_cfg_t *c) {
     static char reported[100];
-    *c = (cast_cfg_t){ TG_CAST_NET_PORT, 1, TG_CAST_NET_DISCOVERY_PORT };
+    *c = (cast_cfg_t){ TG_CAST_NET_PORT, 1, TG_CAST_NET_DISCOVERY_PORT, 1, TG_WEB_PORT };
     char path[300], text[CONFIG_MAX], v[32], bad[100] = "";
     const char *env = getenv("TG_CONFIG_FILE");
     snprintf(path, sizeof path, "%s", env && *env ? env : TG_PATH_CONFIG "/screencast.conf");
@@ -954,15 +1197,31 @@ static void cast_config(cast_cfg_t *c) {
         if (conf_value(text, "discovery", v, sizeof v)) c->discovery = strcmp(v, "0") != 0;
         if (conf_value(text, "discovery_port", v, sizeof v))
             c->discovery_port = port_or("discovery_port", v, c->discovery_port, bad, sizeof bad);
+        if (conf_value(text, "web", v, sizeof v)) c->web = strcmp(v, "0") != 0;
+        if (conf_value(text, "web_port", v, sizeof v)) c->web_port = port_or("web_port", v, c->web_port, bad, sizeof bad);
     }
     if (strcmp(bad, reported) && bad[0]) vlog("not a port from 1 to 65535: %s (the default is used)", bad);
     snprintf(reported, sizeof reported, "%s", bad);
 }
 
 typedef struct {
-    int tcp, port, udp, udp_port;
-    char tcp_why[200], udp_why[200];
+    int tcp, port, udp, udp_port, web, web_port, web_asked; /* web_port: bound; web_asked: the setting's */
+    char tcp_why[200], udp_why[200], web_why[200];
 } listeners_t;
+
+/* A port below 1024 needs a privilege the goggles may not give the bridge: the page then takes
+ * TG_WEB_FALLBACK_PORT, and Home shows the address it has. */
+static int web_listen(const char *ip, int *port, char *why, size_t n) {
+    int fd = net_listen(ip, *port, why, n);
+    if (fd >= 0 || (errno != EACCES && errno != EPERM) || *port >= 1024 || *port == TG_WEB_FALLBACK_PORT) return fd;
+    char refused[200];
+    snprintf(refused, sizeof refused, "%s", why);
+    fd = net_listen(ip, TG_WEB_FALLBACK_PORT, why, n);
+    if (fd < 0) return -1;
+    vlog("%s: the browser player takes port %d instead", refused, TG_WEB_FALLBACK_PORT);
+    *port = TG_WEB_FALLBACK_PORT;
+    return fd;
+}
 
 static void bind_failed(char *last, size_t n, const char *why) {
     if (strcmp(last, why)) vlog("%s", why);
@@ -985,6 +1244,19 @@ static void listeners_apply(listeners_t *l, const char *ip, const cast_cfg_t *cf
         } else bind_failed(l->tcp_why, sizeof l->tcp_why, why);
     }
     if (l->tcp < 0) return;
+    if (!cfg->web) {
+        if (l->web >= 0) { close(l->web); l->web = -1; vlog("the browser player is off"); }
+    } else if (l->web < 0 || cfg->web_port != l->web_asked) {
+        int port = cfg->web_port, fd = web_listen(ip, &port, why, sizeof why);
+        if (fd >= 0) {
+            if (l->web >= 0) close(l->web);
+            l->web = fd;
+            l->web_port = port;
+            l->web_asked = cfg->web_port;
+            l->web_why[0] = 0;
+            vlog("the browser player on http://%s:%d/", ip, l->web_port);
+        } else bind_failed(l->web_why, sizeof l->web_why, why);
+    }
     if (!cfg->discovery) {
         if (l->udp >= 0) { close(l->udp); l->udp = -1; }
     } else if (l->udp < 0 || cfg->discovery_port != l->udp_port) {
@@ -1019,7 +1291,8 @@ static int serve_net(net_link_t link) {
     cast_config(&cfg);
     unsigned ifindex = if_nametoindex(link.ifname);
     struct in_addr ip;
-    listeners_t l = { .tcp = -1, .udp = -1 };
+    listeners_t l = { .tcp = -1, .udp = -1, .web = -1 };
+    snprintf(g_web_ip, sizeof g_web_ip, "%s", link.ip);
     if (!g_exit && ifindex && inet_pton(AF_INET, link.ip, &ip) == 1) listeners_apply(&l, link.ip, &cfg);
     if (l.tcp < 0) {
         if (!ifindex) vlog("the network's interface is gone");
@@ -1067,7 +1340,7 @@ static int serve_net(net_link_t link) {
             }
             check = now + TG_NETWORK_HOLD_POLL_MS * 1000ull;
         }
-        status_net(link.ip, l.port);
+        status_net(link.ip, l.port, l.web >= 0 ? l.web_port : 0);
         /* before the reap: a session that cast and ended since the last pass still counts */
         if (kids_casting()) active = now;
         reap_kids();
@@ -1075,10 +1348,11 @@ static int serve_net(net_link_t link) {
             vlog("no PC for %d s: leaving", TG_CAST_NET_IDLE_S);
             break;
         }
-        struct pollfd pf[3] = { { l.tcp, POLLIN, 0 }, { l.udp, POLLIN, 0 }, { g_probe.pid ? net_probe_fd(&g_probe) : -1, POLLIN, 0 } };
+        struct pollfd pf[4] = { { l.tcp, POLLIN, 0 }, { l.udp, POLLIN, 0 }, { g_probe.pid ? net_probe_fd(&g_probe) : -1, POLLIN, 0 },
+                                { l.web, POLLIN, 0 } };
         int wait_ms = g_probe.pid ? net_probe_wait_ms(&g_probe) : 1000;
         struct timespec ts = { wait_ms / 1000, wait_ms % 1000 * 1000000L };
-        int r = ppoll(pf, 3, &ts, &unblocked);
+        int r = ppoll(pf, 4, &ts, &unblocked);
         if (r < 0 && errno != EINTR) { vlog("poll: %s", strerror(errno)); rc = 1; break; }
         if (r <= 0) continue;
         /* an answer that came with a connection is read first: no session starts on a link already found lost */
@@ -1091,14 +1365,25 @@ static int serve_net(net_link_t link) {
         } else if (pf[1].revents & POLLIN) {
             if (net_discovery_handle(l.udp, l.port, ifindex, ip) > 0) active = now_us();
         }
+        const int listening[3] = { l.tcp, l.udp, l.web };
         if (pf[0].revents & POLLIN) {
             int fd = net_accept(l.tcp);
             if (fd >= 0) {
-                spawn_client(fd, l.tcp, l.udp, &unblocked);
+                spawn_client(fd, 0, listening, &unblocked);
             } else if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED && errno != EPROTO) {
                 vlog("accept: %s", strerror(errno));
                 usleep(200000);
             }
+        }
+        if (pf[3].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            vlog("the browser player stopped: its listener failed");
+            close(l.web);
+            l.web = -1;
+        } else if (pf[3].revents & POLLIN) {
+            g_web_port = l.web_port;
+            int fd = net_accept(l.web);
+            if (fd >= 0) spawn_client(fd, 1, listening, &unblocked);
+            else if (errno != EAGAIN && errno != EINTR && errno != ECONNABORTED && errno != EPROTO) vlog("accept: %s", strerror(errno));
         }
     }
     sigprocmask(SIG_SETMASK, &unblocked, NULL);
@@ -1107,6 +1392,7 @@ static int serve_net(net_link_t link) {
     vlog("stopping");
     ready_remove();
     if (l.udp >= 0) close(l.udp);
+    if (l.web >= 0) close(l.web);
     close(l.tcp);
     stop_kids();
     /* after the viewers are stopped: a check stuck in the kernel must not keep them streaming */

@@ -1,0 +1,14 @@
+{
+  "$comment": "Screen Cast's own values; docs/mods.md \"A mod's own contract\".",
+  "web": {
+    "$comment": "The browser player (bridge/web.c, bridge/fmp4.c, assets/player.html): a page and a WebSocket on the Network link's address, the liveview as fragmented MP4. port: the web_port setting's default, so the address alone is the page's URL. fallback_port: taken instead when the system refuses a port below 1024 (that needs CAP_NET_BIND_SERVICE, and SELinux's leave for it). page: the asset served at /, found beside bin/ in the mod's install; page_max: the largest one served. head_max: the longest request head; head_s: how long a connection has to send it. path: the WebSocket's. frame_hint_us: a first frame's duration, before the time between two frames is known (the liveview's 60 a second).",
+    "port": 80,
+    "fallback_port": 8080,
+    "page": "player.html",
+    "page_max": 65536,
+    "head_max": 4096,
+    "head_s": 5,
+    "path": "/live",
+    "frame_hint_us": 16667
+  }
+}

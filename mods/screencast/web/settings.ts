@@ -2,10 +2,13 @@
 import manifest from "../mod.json" with { type: "json" };
 
 const c = manifest.config;
-export const DEFAULTS = { port: Number(c.port.default), discoveryPort: Number(c.discovery_port.default) };
+export const DEFAULTS = { port: Number(c.port.default), discoveryPort: Number(c.discovery_port.default), webPort: Number(c.web_port.default) };
 
 /** The listener settings `web/Listeners.svelte` shows and checks; the mod card's form leaves them out. */
-export const LISTENER_FIELDS = ["port", "discovery", "discovery_port"] as const;
+export const LISTENER_FIELDS = ["port", "discovery", "discovery_port", "web", "web_port"] as const;
+
+/** Where a browser opens the player on the network at address: the address alone on port 80 */
+export const playerUrl = (address: string, port: number): string => `http://${address}${port === 80 ? "" : `:${port}`}`;
 
 /** Why a port setting is refused, or null; the bridge would use the default for it. */
 export const portError = (v: string): string | null =>

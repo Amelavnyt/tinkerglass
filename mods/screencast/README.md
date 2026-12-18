@@ -1,6 +1,7 @@
 # Screen Cast
 
-The drone's video on a PC, over USB or the network (Wi-Fi, through the Network mod), from one of two sources:
+The drone's video on a PC, over USB or the network (Wi-Fi, through the Network mod), or in any browser on that
+network ([In a browser](#in-a-browser)), from one of two sources:
 
 - **liveview** (default): the stream the goggles already encode for the phone app: the drone's
   video composited with the OSD, H.264 1920x1080, taken from DJI's media data service and
@@ -142,11 +143,42 @@ tg screencast --serve                               # start the network cast fro
 tg screencast --stop                                # end it (a watching PC gets DONE; the link stays up)
 ```
 
-A web page cannot play the network stream (a browser opens no raw TCP or UDP connections):
+A web page cannot play the wire format below (a browser opens no raw TCP or UDP connections):
 `tg screencast` receives it (ffplay, `--tcp` for OBS, `--out` to record); the panel's own viewer
-always uses USB.
+always uses USB. For a browser the bridge has a player of its own, next section.
 
-Changing `port`, `discovery` or `discovery_port` while serving updates the listeners without
+### In a browser
+
+With `web` on (the default), the bridge also listens on `web_port` (80) of the link's address and
+serves `assets/player.html`: on the goggles' hotspot `http://192.168.4.1` opens it on a phone or
+PC, in `join` mode the address the goggles' Screen Cast page shows (its Home card names the page's
+address while it waits). Where the goggles refuse a port below 1024 to the bridge (it needs
+`CAP_NET_BIND_SERVICE`, and SELinux's leave when enforcing), the page takes 8080 instead
+(`http://192.168.4.1:8080`), and Home shows that address. Nothing is installed. The page opens a WebSocket at `/live`, and the
+bridge sends the liveview as fragmented MP4 (`bridge/fmp4.c`): the codec as text, an init segment
+from the SPS and PPS, then one fragment per access unit, its NAL units length-prefixed. The page
+plays them with Media Source Extensions (`ManagedMediaSource` on an iPhone, iOS 17.1 or later), and
+keeps near the live edge: a tenth faster when it is behind, a jump when it is half a second behind.
+A browser that falls behind drops what waits and goes on at the next key frame; the bridge's own
+queue does the same (the liveview source). A page in the background lets go of the stream after
+10 s, and connects again in front. Nothing is decoded or encoded on the goggles.
+
+- One viewer at a time, a PC or a browser: the next browser is told so and tries again every 5 s.
+  When the stream's parameter sets change, or the bridge stops, the page says why and connects again.
+- The stream has no B-frames (`pic_order_cnt_type` 2 on the goggles), so a frame's decode and
+  presentation times are one; a frame lasts the time since the one before, so the timeline has no
+  gaps and follows the encoder's clock. The page asks for the stream's codec (High 5.2), and
+  otherwise the same profile at a lower level, which a 1080p stream at 60 a second fits.
+- Only `GET /` and the WebSocket at `/live` are answered (one page, no files from disk by path).
+  `Host` must be the link's address, so a name that resolves to it (DNS rebinding) is refused, and
+  an `Origin`, when there is one, must be that page, so another site open in the same browser cannot
+  play the stream. The page carries a Content-Security-Policy: it loads nothing from elsewhere and connects only to its
+  own WebSocket.
+- Not yet tried on the goggles: whether port 80 binds there or the page takes 8080, and playback on phones (Chrome on
+  Android, Safari on iOS). Validated with the host tests and in headless Chrome against a recorded
+  1080p60 High 5.2 stream through the bridge (no frames dropped, 0.03 to 0.08 s behind the newest).
+
+Changing `port`, `discovery`, `discovery_port`, `web` or `web_port` while serving updates the listeners without
 restarting the session or interrupting a connected viewer. The panel saves a port only when it is
 one (1 to 65535); an empty value is the default, and any other value set with `tg config` that is not a
 port is logged and the default is used. A stopped bridge stays stopped. If a requested port cannot bind, the old listener stays
@@ -174,7 +206,9 @@ active and the bridge logs the reason; choose a free port instead.
   broadcast reaches no other), but it answers only requests that arrive on the link's interface and
   address; `discovery=0` closes it.
 - Host tests: `test/net.test.ts` (discovery and the listener), `test/net_client.test.ts` (the PC
-  side), `test/net_ask.test.ts` (reading the Network mod's link with `network status`, against its program); `test/bridge.test.ts` covers `--network` and `--stop`, `host/cli/test/serve.test.ts` the CLI side.
+  side), `test/net_ask.test.ts` (reading the Network mod's link with `network status`, against its program); `test/bridge.test.ts` covers `--network` and `--stop`, and the browser player against a
+  recording (`test/fixtures/liveview.h264`, checked with ffprobe where it is installed); `test/web.test.ts` its HTTP, WebSocket and MP4
+  parts; `host/cli/test/serve.test.ts` the CLI side.
 
 ## Wire format
 
