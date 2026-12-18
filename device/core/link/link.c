@@ -622,6 +622,16 @@ static void do_write_file(const tinkerglass_control_v1_WriteFile *q, response *r
                 "%s is below /system or /vendor: those change only through an install", q->path);
         return;
     }
+    /* Nothing a client needs, and a wrong write costs more than an accident should: the radios'
+     * factory calibration (/cali), the boot trigger tgd keeps in /cache, DJI's flight records and
+     * the kernel's own files. Clients write the mods' data folders (and the SD card). */
+    static const char *const kept[] = { "/cali", "/cache", "/blackbox", "/dev", "/proc", "/sys" };
+    for (size_t i = 0; i < sizeof kept / sizeof *kept; i++)
+        if (below(q->path, kept[i])) {
+            set_msg(r, tinkerglass_control_v1_Code_CODE_DENIED,
+                    "%s is below %s: the control link does not write or delete there", q->path, kept[i]);
+            return;
+        }
     char real[TGC_PATH_MAX], part[TGC_PATH_MAX + 8], dir[TGC_PATH_MAX];
     tgc_path(real, sizeof real, q->path);
     if (q->remove) {

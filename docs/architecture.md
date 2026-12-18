@@ -430,7 +430,7 @@ for everything a user sees or changes; ADB stays for what needs a root shell.
 |---|---|
 | `status` | the session, the apps, and tgd's own status (`tgd status`, as JSON) |
 | `get_config` / `set_config` | a mod's settings, through the one writer (below); with `apply`, a change that is not live reloads the UI |
-| `read_file` / `write_file` | any file the session may read; writes anywhere but `/system` and `/vendor`, whole files only (next to it, renamed at the end) — nothing is restricted beyond what prevents an accident: ADB is root anyway |
+| `read_file` / `write_file` | any file the session may read; writes and deletes anywhere but `/system` and `/vendor` (an install's) and `/cali`, `/cache`, `/blackbox`, `/dev`, `/proc` and `/sys` (the radios' factory calibration, the boot trigger, DJI's records, the kernel's files), whole files only (next to it, renamed at the end) — nothing is restricted beyond what prevents an accident: ADB is root anyway |
 | `get_schema` | one mod's settings as the schema has them (type, label, choices, range, default, live): enough to show them without its `mod.json` (eyepiece-pc does) |
 | `disk_usage` | `df -k` of the mounted block devices |
 | `reload` | a fresh UI with the mods (`run/reload.req`) |

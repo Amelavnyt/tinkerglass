@@ -358,7 +358,7 @@ describe("core.link", { timeout: 60_000 }, () => {
     await l.close();
   });
 
-  test("files: read pieces (from the end too), write whole files in pieces, delete; /system and /vendor refused", async () => {
+  test("files: read pieces (from the end too), write whole files in pieces, delete; /system, /vendor, /cali, /cache, /blackbox and the kernel's refused", async () => {
     const r = makeRoot();
     startLink(r);
     const l = await connect(r);
@@ -379,6 +379,17 @@ describe("core.link", { timeout: 60_000 }, () => {
     assert.ok(!existsSync(real));
     await assert.rejects(l.writeFile("/vendor/tinkerglass/x", new Uint8Array([1])), (e: LinkError) => e.code === Code.DENIED);
     await assert.rejects(l.writeFile("/system/etc/x", new Uint8Array([1])), (e: LinkError) => e.code === Code.DENIED);
+    // the radios' calibration, the boot trigger, DJI's records and the kernel's files: neither written nor deleted
+    for (const kept of ["/cali/sdr/nvram/rf_nvram.bin", "/cache/upgrade_test/upgrade_info", "/blackbox/system/system.log",
+      "/dev/mem", "/proc/sys/kernel/x", "/sys/class/gpio/gpio0/value"]) {
+      mkdirSync(dirname(join(r.dir, kept)), { recursive: true });
+      writeFileSync(join(r.dir, kept), "stock");
+      await assert.rejects(l.writeFile(kept, new Uint8Array([1])), (e: LinkError) => e.code === Code.DENIED, kept);
+      await assert.rejects(l.removeFile(kept), (e: LinkError) => e.code === Code.DENIED, kept);
+      assert.equal(readFileSync(join(r.dir, kept), "utf8"), "stock", kept);
+    }
+    await l.writeFile("/caliber/x", new Uint8Array([1]));       // a name that only begins the same is no folder of theirs
+    await l.removeFile("/caliber/x");
     await assert.rejects(l.readFile("relative/path"), (e: LinkError) => e.code === Code.INVALID);
     await assert.rejects(l.writeFile("/data/../vendor/x", new Uint8Array([1])), (e: LinkError) => e.code === Code.INVALID);
     for (const sneaky of ["//system/etc/x", "/data//x", "//vendor/tinkerglass/x", "/data/x/"])
