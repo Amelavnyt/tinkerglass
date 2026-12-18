@@ -9,6 +9,16 @@ export function panelHeight(event: MessageEvent<unknown>, source: Window | null)
   return Math.max(1, Math.ceil(data.height));
 }
 
+/** What a mod's panel may load: its own inline code and styles, pictures, fonts and media it makes
+ *  itself (data: and blob: URLs, a captured screen), and nothing from the network. A panel can read
+ *  files on the goggles (file.get); without this it could send them anywhere with fetch or an
+ *  image URL. (It can still navigate its own frame away: the sandbox allows that.) */
+export const PANEL_CSP = [
+  "default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'",
+  "img-src data: blob:", "font-src data: blob:", "media-src data: blob: mediastream:",
+  "connect-src data: blob:", "form-action 'none'", "base-uri 'none'",
+].join("; ");
+
 export function panelDocument(html: string, css: string): string {
   const styles = JSON.stringify(`${css}\nhtml { scrollbar-gutter: auto; overflow: hidden; }\nbody { background: transparent; display: flow-root; }`)
     .replace(/</g, "\\u003c");
@@ -30,5 +40,7 @@ document.addEventListener("DOMContentLoaded", () => {
   report();
 });
 </script>`;
-  return html.replace(/^(\s*<!doctype\s+html[^>]*>)?/i, (doctype) => doctype + script);
+  // first in the document: a policy applies only to what comes after it
+  const policy = `<meta http-equiv="Content-Security-Policy" content="${PANEL_CSP}">`;
+  return html.replace(/^(\s*<!doctype\s+html[^>]*>)?/i, (doctype) => doctype + policy + script);
 }

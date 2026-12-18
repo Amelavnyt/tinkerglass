@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { validateManifest } from "../../core/src/mod/manifest.ts";
 import { device } from "../../core/src/contract.ts";
 import { installedPanelAsset, PanelHost, PanelPreferences, type PanelOperations, type PanelVideo } from "../src/lib/panel-host.ts";
-import { panelDocument, panelHeight } from "../src/lib/panel-frame.ts";
+import { PANEL_CSP, panelDocument, panelHeight } from "../src/lib/panel-frame.ts";
 
 test("panel height messages are scoped to the current frame and bounded", () => {
   const source = {} as Window;
@@ -20,11 +20,25 @@ test("panel height messages are scoped to the current frame and bounded", () => 
 test("panel document keeps the doctype and safely embeds host styles", () => {
   const html = '<!doctype html><html><head></head><body><p>panel</p></body></html>';
   const result = panelDocument(html, 'p::after { content: "</script>"; }');
-  assert.match(result, /^<!doctype html><script>/);
+  assert.match(result, /^<!doctype html><meta http-equiv="Content-Security-Policy" content="[^"]+"><script>/);
   assert.ok(result.endsWith(html.slice("<!doctype html>".length)));
   assert.equal((result.match(/<\/script>/gi) ?? []).length, 1);
   assert.ok(result.includes("\\u003c/script>"));
   assert.ok(panelDocument("<div>panel</div>", "").endsWith("<div>panel</div>"));
+});
+
+test("a panel's policy keeps it off the network: its own inline code, nothing it could send files to", () => {
+  const rules = new Map(PANEL_CSP.split("; ").map((r) => { const [k, ...v] = r.split(" "); return [k, v] as const; }));
+  assert.deepEqual(rules.get("default-src"), ["'none'"]);
+  assert.deepEqual(rules.get("connect-src"), ["data:", "blob:"], "no fetch, XHR, WebSocket or beacon to a host");
+  for (const k of ["img-src", "font-src", "media-src"])
+    assert.ok(rules.get(k)!.every((v) => /^(data|blob|mediastream):$/.test(v)), `${k}: no URL of a host`);
+  assert.deepEqual(rules.get("script-src"), ["'unsafe-inline'"], "the bundled panel is one inline module");
+  assert.deepEqual(rules.get("form-action"), ["'none'"]);
+  assert.ok(!PANEL_CSP.includes('"'), "fits the attribute");
+  // first in the document: a policy covers only what comes after it, the height reporter included
+  const doc = panelDocument("<p>x</p>", "");
+  assert.ok(doc.indexOf("Content-Security-Policy") < doc.indexOf("<script>"));
 });
 
 function fixture(openVideo?: () => Promise<PanelVideo>, readFile?: (path: string) => Promise<Uint8Array>,
