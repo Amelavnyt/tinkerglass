@@ -584,7 +584,13 @@ const fallbackFree = async () => {
   }
 };
 
+/** The lowest port anyone may bind (Linux's default is 1024; Docker sets 0 in its containers). */
+const unprivilegedPortStart = () => {
+  try { return Number(readFileSync("/proc/sys/net/ipv4/ip_unprivileged_port_start", "utf8")); } catch { return 1024; }
+};
+
 test("a port below 1024 that the system refuses: the browser player takes its fallback", { timeout: 20000, skip: !SETPRIV && "needs root and setpriv" }, async (t) => {
+  if (unprivilegedPortStart() <= 80) return t.skip("this system lets any process bind port 80 (net.ipv4.ip_unprivileged_port_start)");
   if (!(await fallbackFree())) return t.skip(`port ${own.web.fallback_port} is taken`);
   const [port] = await freePorts(1);
   const g = goggles();
