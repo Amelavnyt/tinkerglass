@@ -62,7 +62,15 @@ int main(void) {
     {
         hud_battery_t b = HUD_BATTERY_NONE;
         log_is("I DUSS7F : 1,10,real_soc:84,bat_on_charge:0,temperature:250\nI DUSS7F : 1,10,real_soc:92,bat_on_charge:1,temperature:255\n", 0);
-        hud_battery_look(&b, g_log); CHECK(b.pct == 92 && b.charging == 1);
+        hud_battery_look(&b, g_log); CHECK(b.pct == 92 && b.charging == 1 && b.temp_c10 == 255);
+        log_is("xx real_soc:97,bat_on_charge:1,a\nx real_soc:9", 0);
+        hud_battery_look(&b, g_log); CHECK(b.pct == 97 && b.charging == 1 && b.temp_c10 == HUD_TEMP_NONE);  /* none in this report */
+        log_is("x real_soc:93,bat_on_charge:0\nnext temperature:300\n", 0);
+        hud_battery_look(&b, g_log); CHECK(b.pct == 93 && b.temp_c10 == HUD_TEMP_NONE);       /* another line's is not the pack's */
+        log_is("xxx real_soc:94,temperature:-55\n", 0);          /* a report where none was: a new one */
+        hud_battery_look(&b, g_log); CHECK(b.pct == 94 && b.temp_c10 == -55);
+        log_is("xxxx real_soc:95,temperature:99999\n", 0);
+        hud_battery_look(&b, g_log); CHECK(b.pct == 95 && b.temp_c10 == HUD_TEMP_NONE);       /* no pack is at 10000 C */
         log_is("xx real_soc:97,bat_on_charge:1,a\nx real_soc:9", 0);
         hud_battery_look(&b, g_log); CHECK(b.pct == 97 && b.charging == 1);
         log_is("x real_soc:96,bat_on_charge:1,a\nx real_soc:95,bat", 0);
@@ -73,6 +81,7 @@ int main(void) {
         hud_battery_look(&b, g_log); CHECK(b.pct == 49 && b.charging == 0);
         log_is("a new log\n", 0);
         for (int k = 1; k <= HUD_BATTERY_MISSED; k++) { hud_battery_look(&b, g_log); CHECK(b.pct == (k < HUD_BATTERY_MISSED ? 49 : -1)); }
+        CHECK(b.temp_c10 == HUD_TEMP_NONE);
         log_is("x real_soc:48,bat_on_charge:0,a\n", 0);
         hud_battery_look(&b, g_log); CHECK(b.pct == 48);
         /* no report any more, the last one still in the log: the value goes too, and does not come back by itself */

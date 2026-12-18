@@ -27,7 +27,7 @@ static void settle(int *shown, int now, int by) { if (now > *shown + by || now <
  * of the looks at worst, 256 KB in 97 %. */
 #define HUD_BATTERY_TAIL (256 * 1024)
 
-int hud_battery_read(const char *path, int *soc, int *charging, long *at) {
+int hud_battery_read(const char *path, int *soc, int *charging, int *temp_c10, long *at) {
     FILE *f = path && *path ? fopen(path, "re") : NULL;
     if (!f) return 0;
     static char buf[HUD_BATTERY_TAIL + 1];
@@ -46,22 +46,26 @@ int hud_battery_read(const char *path, int *soc, int *charging, long *at) {
     for (const char *q = strstr(buf, "real_soc:"); q; q = strstr(q + 1, "real_soc:")) last = q;
     int v = 0, ch = 0;
     if (!last || sscanf(last, "real_soc:%d", &v) != 1 || v < 0 || v > 100) return 0;
-    const char *c = strstr(last, "bat_on_charge:");
+    const char *c = strstr(last, "bat_on_charge:"), *tt = strstr(last, "temperature:"), *eol = last + strcspn(last, "\n");
+    int t = 0;
     *soc = v;
     *at = from + (last - buf);
-    *charging = c && c < last + strcspn(last, "\n") && sscanf(c, "bat_on_charge:%d", &ch) == 1 && ch != 0;
+    *charging = c && c < eol && sscanf(c, "bat_on_charge:%d", &ch) == 1 && ch != 0;
+    *temp_c10 = tt && tt < eol && sscanf(tt, "temperature:%d", &t) == 1 && t > -400 && t < 1500 ? t : HUD_TEMP_NONE;
     return 1;
 }
 
 void hud_battery_look(hud_battery_t *b, const char *path) {
-    int pct, charging;
+    int pct, charging, temp;
     long at;
-    if (hud_battery_read(path, &pct, &charging, &at) && at != b->at) *b = (hud_battery_t){ pct, charging, 0, at };
-    else if (b->missed < HUD_BATTERY_MISSED && ++b->missed == HUD_BATTERY_MISSED) b->pct = -1, b->charging = 0;
+    if (hud_battery_read(path, &pct, &charging, &temp, &at) && at != b->at) *b = (hud_battery_t){ pct, charging, 0, at, temp };
+    else if (b->missed < HUD_BATTERY_MISSED && ++b->missed == HUD_BATTERY_MISSED) b->pct = -1, b->charging = 0, b->temp_c10 = HUD_TEMP_NONE;
 }
 
 static int g_battery;                                   /* atomic: the card has a value */
 int hud_battery_known(void) { return __atomic_load_n(&g_battery, __ATOMIC_RELAXED); }
+static int g_battery_temp = HUD_TEMP_NONE;              /* atomic */
+int hud_battery_temp(void) { return __atomic_load_n(&g_battery_temp, __ATOMIC_RELAXED); }
 
 void hud_params(const hud_in_t *in, const analog_settings_t *set, hud_shown_t *shown, g3h_params_t *out) {
     static const int ROW[4] = { G3H_R0, G3H_R1, G3H_A2, G3H_A3 };       /* by mask bit */
@@ -190,7 +194,10 @@ static void *run(void *arg) {
     hud_battery_t batt = HUD_BATTERY_NONE;
     for (unsigned tick = 0;; tick++) {
         if (tick % 5 == 0) settings_read(R.config, &set);   /* live, as Settings changes them */
-        if (tick % 10 == 0) hud_battery_look(&batt, TG_PATH_BLACKBOX_LOG);
+        if (tick % 10 == 0) {
+            hud_battery_look(&batt, TG_PATH_BLACKBOX_LOG);
+            __atomic_store_n(&g_battery_temp, batt.temp_c10, __ATOMIC_RELAXED);
+        }
         hud_in_t in;
         g3h_params_t p;
         R.sample(&in);

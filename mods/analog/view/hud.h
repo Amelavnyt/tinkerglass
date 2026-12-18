@@ -26,16 +26,20 @@ typedef struct {
 } hud_in_t;
 
 /* The goggles' battery, from the last whole report in dji_sys' log (as tgd.c). 1 = found, `at` is its
- * place in the file; else nothing is changed. */
-int hud_battery_read(const char *path, int *soc, int *charging, long *at);
+ * place in the file, `temp_c10` the pack's temperature in 0.1 °C (HUD_TEMP_NONE when the report has none);
+ * else nothing is changed. */
+#define HUD_TEMP_NONE (-10000)
+int hud_battery_read(const char *path, int *soc, int *charging, int *temp_c10, long *at);
 /* Looked at every 2 s. A look without a new report (a log just begun anew, or none written any more)
  * keeps the value, for about 14 s. */
 #define HUD_BATTERY_MISSED 7
-typedef struct { int pct, charging, missed; long at; } hud_battery_t;
-#define HUD_BATTERY_NONE ((hud_battery_t){ -1, 0, 0, -1 })
+typedef struct { int pct, charging, missed; long at; int temp_c10; } hud_battery_t;
+#define HUD_BATTERY_NONE ((hud_battery_t){ -1, 0, 0, -1, HUD_TEMP_NONE })
 void hud_battery_look(hud_battery_t *b, const char *path);
 /* Any thread: the HUD has a value to show. Without one DJI's own icon stays (stock_ui.c). */
 int hud_battery_known(void);
+/* Any thread: the battery's temperature (0.1 °C) the HUD last saw, HUD_TEMP_NONE without one (radio.log) */
+int hud_battery_temp(void);
 
 /* The gain a frame's peak was taken at, for its dB: the frame's own (radio.c moves it to the first samples at a new
  * gain, the radio's own fast changes included, so the first frame after one already has it), else the viewer's: a

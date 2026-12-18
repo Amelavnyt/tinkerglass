@@ -42,6 +42,7 @@
 #include "scan.h"
 #include "screen.h"
 #include "service.h"
+#include "thermal.h"
 #include "video.h"
 #include "tg_contract.h"
 
@@ -740,14 +741,18 @@ static void beside_status(char *out, size_t n, const char *name) {
 /* What a flight looked like, for reading afterwards (service.log is emptied when it grows): every 10 s the picture and
  * the radio's numbers, and every break of the stream as it happens. Wall time, so that it lines up with the flight.
  * Written by later.h's thread; a line that comes while the one before is still being written is dropped. */
+static int stamp(char *line, size_t n) {
+    const time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    return snprintf(line, n, "%04d-%02d-%02d %02d:%02d:%02d ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
 static void flight_log(const char *f, ...) {
     char path[300], line[512];
     if (!g_status) return;
     beside_status(path, sizeof path, "radio.log");
-    const time_t t = time(NULL);
-    struct tm tm;
-    localtime_r(&t, &tm);
-    int n = snprintf(line, sizeof line, "%04d-%02d-%02d %02d:%02d:%02d ", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    int n = stamp(line, sizeof line);
     va_list a;
     va_start(a, f);
     vsnprintf(line + n, sizeof line - n - 1, f, a);
@@ -756,6 +761,21 @@ static void flight_log(const char *f, ...) {
     line[n] = '\n';
     line[n + 1] = 0;
     later_to(LATER_FLIGHT, path, line, 1);
+}
+
+/* After each 10 s line, on later.h's thread (which writes radio.log, so the lines keep their order): the goggles'
+ * hottest thermal zone and the battery pack. What is not known is left out; with neither, no line. */
+static void temp_log(void) {
+    char path[300], type[32], line[200];
+    const int mc = thermal_hottest(THERMAL_DIR, type, sizeof type), bat = hud_battery_temp();
+    if (mc == THERMAL_NONE && bat == HUD_TEMP_NONE) return;
+    int n = stamp(line, sizeof line);
+    n += snprintf(line + n, sizeof line - n, "temperature:");
+    if (mc != THERMAL_NONE) n += snprintf(line + n, sizeof line - n, " goggles %.1f C (%s)", mc / 1000.0, type[0] ? type : "?");
+    if (bat != HUD_TEMP_NONE) n += snprintf(line + n, sizeof line - n, "%s battery %.1f C", mc != THERMAL_NONE ? "," : "", bat / 10.0);
+    snprintf(line + n, sizeof line - n, "\n");
+    beside_status(path, sizeof path, "radio.log");
+    later_write(path, line, 1);
 }
 
 /* The settings file, read again every second on later.h's thread: the picture's threads do not wait for flash */
@@ -800,6 +820,7 @@ static void flight_report(int mhz, uint64_t t, uint64_t start) {
                r.gains - r0.gains, r.restarts - r0.restarts, r.packed - r0.packed ? (double)(r.pack_cycles - r0.pack_cycles) / (r.packed - r0.packed) : 0,
                r.packed - r0.packed ? (double)(r.usb_cycles - r0.usb_cycles) / (r.packed - r0.packed) : 0, one + two ? two * 100u / (one + two) : 0u, share);
     last = t; lost0 = g_lost; jumps0 = g_jumps; steps0 = g_steps; fields0 = V.fields; synced0 = V.synced; r0 = r;
+    later_call(LATER_TEMP, temp_log);
 }
 
 int main(int argc, char **argv) {
