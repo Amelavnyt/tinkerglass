@@ -20,6 +20,8 @@ export interface Device {
    *  false without `firmware` means not known (a reconnect that did not finish). */
   firmware?: FirmwareInfo;
   permissive?: boolean;
+  /** the switch was not tried: the firmware matrix does not know this build (selinux.ts) */
+  selinuxSkipped?: boolean;
   /** Re-open after the goggles re-enumerated (stopping the UI can do that). */
   reconnect?(): Promise<void>;
 }

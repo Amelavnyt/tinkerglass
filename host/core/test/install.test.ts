@@ -14,7 +14,7 @@ import { isRunning, kv, sessionView, watchTiming } from "../src/session.ts";
 import { validateManifest } from "../src/mod/manifest.ts";
 import { FakeGoggles } from "./fake.ts";
 import { tmpDir } from "../../leftovers.ts";
-import { connected } from "../src/selinux.ts";
+import { connected, switchPermissive } from "../src/selinux.ts";
 import { planLocalMods, planMarketplace } from "../src/mod/plan.ts";
 import { readInstalledLocalMod, readInstalledMods } from "../src/mod/installed.ts";
 import { readModRelease, writeModRelease, type ModReleaseMeta } from "../src/mod/release.ts";
@@ -759,6 +759,35 @@ test("SELinux stays enforcing (no known address): the connection opens, status w
   // the kill switch is only a state file: tried, not refused (here tgd fails: nothing installed)
   await assert.rejects(setBootMode(dev, "never"), (e: Error) => !why.test(e.message));
   assert.ok(dev.commands.some((c) => /safe on/.test(c)));
+});
+
+test("a build the firmware list does not know: no kernel write until the user says yes to it", async () => {
+  const dev = stock();
+  dev.build = "10.00.99.99";          // a DJI update, say: its selinux_state may be elsewhere
+  await connected(dev);
+  assert.equal(dev.selinux, "Enforcing");
+  assert.equal(dev.permissive, false);
+  assert.equal(dev.selinuxSkipped, true);
+  assert.ok(!dev.commands.some((c) => /devmem/.test(c)), "no devmem at all");
+  const why = /SELinux stays enforcing: firmware unknown is not in tinkerglass's firmware list, so nothing was written to its kernel/;
+  await assert.rejects(install(dev, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "ram", log: quiet }), why);
+  await assert.rejects(uninstall(dev, false, quiet), why);
+  // the yes: the same switch as on a known build
+  assert.equal(await switchPermissive(dev), true);
+  assert.equal(dev.selinux, "Permissive");
+  assert.equal(dev.selinuxSkipped, false);
+  assert.equal((await install(dev, await bundle("0.1.0"), { mods: [], bootStart: false }, { firmware: fw, target: "ram", log: quiet })).ok, true);
+  // asked for up front (tg with TG_UNTESTED_FIRMWARE=1)
+  const cli = stock();
+  cli.build = "10.00.99.99";
+  await connected(cli, { untested: true });
+  assert.equal(cli.permissive, true);
+  assert.equal(cli.selinuxSkipped, false);
+  // a known build switches at once, as before
+  const known = stock();
+  await connected(known);
+  assert.equal(known.permissive, true);
+  assert.equal(known.selinuxSkipped, false);
 });
 
 test("a reconnect that did not finish leaves the SELinux mode unknown: refused as unknown", async () => {

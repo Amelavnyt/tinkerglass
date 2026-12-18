@@ -36,6 +36,8 @@ export class AdbDevice implements Device {
   /** set by selinux.ts `connected` */
   firmware!: FirmwareInfo;
   permissive = true;
+  /** set by selinux.ts `connected` */
+  selinuxSkipped?: boolean;
   private readonly sel: string[];
 
   constructor(serial?: string) {
@@ -91,7 +93,8 @@ export async function connectDevice(serial?: string): Promise<AdbDevice> {
   if (!want && !devs.length) throw new Error("no ADB device: connect the goggles and run ./tg adb to enable ADB");
   if (!want && devs.length > 1) throw new Error(`several ADB devices (${devs.map((d) => d.serial).join(", ")}): use --serial`);
   const dev = new AdbDevice(want ?? devs[0].serial);
-  await connected(dev);
-  if (!dev.permissive) process.stderr.write(`warning: ${stayedEnforcing(dev.firmware)}\n`);
+  // a build firmware.json does not list is switched only when asked to (selinux.ts `connected`)
+  await connected(dev, { untested: process.env.TG_UNTESTED_FIRMWARE === "1" });
+  if (!dev.permissive) process.stderr.write(`warning: ${stayedEnforcing(dev.firmware, dev.selinuxSkipped)}\n`);
   return dev;
 }

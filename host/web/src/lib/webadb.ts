@@ -93,6 +93,8 @@ export class WebAdbDevice implements Device {
   /** set by selinux.ts `connected`; unset again while a reconnect has not finished it */
   firmware?: FirmwareInfo;
   permissive = true;
+  /** set by selinux.ts `connected` */
+  selinuxSkipped?: boolean;
 
   private constructor(adb: Adb, serial: string, usb: USBDevice) {
     this.adb = adb;

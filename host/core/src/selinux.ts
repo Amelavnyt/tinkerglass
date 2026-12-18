@@ -28,30 +28,52 @@ export function devmemScript(fw: FirmwareInfo): string {
 }
 
 /** The one sentence for goggles that stayed enforcing: the warning when they connect and the
- *  error of every operation that needs permissive. */
-export const stayedEnforcing = (fw: FirmwareInfo | undefined) =>
-  `SELinux stays enforcing: firmware ${fw?.version ?? "unknown"} has no known selinux_state address; ` +
-  "status, logs and the shell work, installing and starting the mods don't";
+ *  error of every operation that needs permissive. `skipped`: the switch was not tried, the
+ *  firmware matrix does not know this build (see `connected`). */
+export const stayedEnforcing = (fw: FirmwareInfo | undefined, skipped = fw?.status === "unknown") => skipped
+  ? `SELinux stays enforcing: firmware ${fw?.version ?? "unknown"} is not in tinkerglass's firmware list, so nothing was ` +
+    "written to its kernel; status, logs and the shell work, installing and starting the mods don't (the web app asks " +
+    "before it installs, starts or uninstalls; tg: set TG_UNTESTED_FIRMWARE=1)"
+  : `SELinux stays enforcing: firmware ${fw?.version ?? "unknown"} has no known selinux_state address; ` +
+    "status, logs and the shell work, installing and starting the mods don't";
 
 /** Once per ADB connection: records the firmware and makes SELinux permissive until the next
  *  reboot; `dev.permissive` is false when the switch did not take. Both are set only once it
- *  finished, so a transport can mark the mode unknown (`permissive` false, no `firmware`). */
-export async function connected(dev: Device): Promise<void> {
+ *  finished, so a transport can mark the mode unknown (`permissive` false, no `firmware`).
+ *
+ *  The switch writes a byte of kernel memory where one of firmware.json's addresses holds the
+ *  expected word. On a build the matrix does not know (a DJI update, say) that word can be
+ *  something else's by chance, so there it is left for the user's yes to the untested firmware
+ *  (`untested`, or `switchPermissive` afterwards); `dev.selinuxSkipped` says so. */
+export async function connected(dev: Device, opts: { untested?: boolean } = {}): Promise<void> {
   const fw = firmwareInfo(firmwareFromBuild((await dev.sh("getprop ro.dji.build.version")).out.trim()));
   let permissive = (await selinuxMode(dev)) === "Permissive";
-  if (!permissive) {
+  const skip = !permissive && fw.status === "unknown" && !opts.untested;
+  if (!permissive && !skip) {
     await dev.sh(devmemScript(fw));
     permissive = (await settled(dev, "Permissive")) === "Permissive";
   }
   dev.firmware = fw;
+  dev.selinuxSkipped = skip;
   dev.permissive = permissive;
+}
+
+/** The switch on goggles `connected` left alone (an untested build, after the user's yes):
+ *  true when they are permissive now. */
+export async function switchPermissive(dev: Device): Promise<boolean> {
+  if (dev.permissive) return true;
+  const fw = dev.firmware ?? firmwareInfo(null);
+  await dev.sh(devmemScript(fw));
+  dev.permissive = (await settled(dev, "Permissive")) === "Permissive";
+  dev.selinuxSkipped = false;
+  return dev.permissive;
 }
 
 /** Refuses on goggles that stayed enforcing (`su` may not `runcon` into the session's domain,
  *  remount /vendor or write /cache), and while the mode is unknown. */
 export function requirePermissive(dev: Device): void {
   if (dev.permissive !== false) return;
-  throw new Error(dev.firmware ? stayedEnforcing(dev.firmware)
+  throw new Error(dev.firmware ? stayedEnforcing(dev.firmware, !!dev.selinuxSkipped)
     : "the SELinux mode is not known: the ADB connection did not finish opening; reconnect");
 }
 

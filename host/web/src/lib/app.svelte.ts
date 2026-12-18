@@ -26,7 +26,7 @@ import {
 import { readLocalModRelease } from "#core/mod/compose.ts";
 import { detectLegacy, type LegacyInstall } from "#core/legacy.ts";
 import { defaultSelection, downgradeFor, platformDowngradeFor, platformUpdateFor, updateFor, type Update } from "#core/plan.ts";
-import { stayedEnforcing } from "#core/selinux.ts";
+import { stayedEnforcing, switchPermissive } from "#core/selinux.ts";
 import { isRunning } from "#core/session.ts";
 import { enableAdb, UsbClaimError } from "#core/usb.ts";
 import { connection } from "./connection.svelte.ts";
@@ -106,7 +106,7 @@ class App {
    *  `status` says is the last sighting, not what the goggles do now */
   lost = $state(false);
   /** pending firmware question: the flow waits for the user's answer */
-  fwQuestion = $state<{ fw: FirmwareInfo; when: "connect" | "install"; answer: (ok: boolean) => void } | null>(null);
+  fwQuestion = $state<{ fw: FirmwareInfo; when: "connect" | "install" | "uninstall" | "start"; answer: (ok: boolean) => void } | null>(null);
   /** the user said yes to this untested firmware (asked once per connection) */
   fwAccepted = $state(false);
 
@@ -429,10 +429,27 @@ class App {
     return true;
   }
 
-  private askFirmware(fw: FirmwareInfo, when: "connect" | "install"): Promise<boolean> {
+  private askFirmware(fw: FirmwareInfo, when: "connect" | "install" | "uninstall" | "start"): Promise<boolean> {
     return new Promise((resolve) => {
       this.fwQuestion = { fw, when, answer: (ok) => { this.fwQuestion = null; if (ok) this.fwAccepted = true; resolve(ok); } };
     });
+  }
+
+  /** Goggles on a build the firmware list does not know stay enforcing when ADB connects (selinux.ts
+   *  `connected`): the kernel write that switches them waits for the user's yes to that firmware,
+   *  asked here when it has not been given yet. False: the user said no. */
+  private async permissiveAfterYes(dev: WebAdbDevice, when: "install" | "uninstall" | "start"): Promise<boolean> {
+    if (dev.permissive !== false || !dev.selinuxSkipped) return true;
+    if (!this.fwAccepted && !(await this.askFirmware(this.fw ?? dev.firmware ?? firmwareInfo(null), when))) return false;
+    if (!(await switchPermissive(dev))) this.log(stayedEnforcing(dev.firmware, false));
+    connection.enforcing = dev.permissive ? null : stayedEnforcing(dev.firmware, false);
+    return true;
+  }
+
+  /** The same for starting the mods (a session runs permissive): a no ends the action. */
+  private async startAfterYes(dev: WebAdbDevice): Promise<void> {
+    if (!(await this.permissiveAfterYes(dev, "start")))
+      throw new Error(`not started: firmware ${dev.firmware?.version ?? "of this build"} was not accepted`);
   }
 
   answerFirmware(ok: boolean) {
@@ -750,6 +767,7 @@ class App {
     return this.guard(opts.ram ? "Trying" : opts.downgrade ? "Downgrading" : update ? "Updating" : "Installing", () => this.withAdb(async () => {
       const fw = this.fw ?? firmwareInfo(null);
       if (fw.status !== "supported" && !this.fwAccepted && !(await this.askFirmware(fw, "install"))) return;
+      if (!(await this.permissiveAfterYes(this.dev!, "install"))) return;
       let snapshot = await readInstalledMods(this.dev!);
       const confirmed = opts.marketplace;
       // a persistent install made from a reviewed plan ends the temporary install as its first step
@@ -861,7 +879,8 @@ class App {
   }
 
   restart = () => this.guard("Restarting", () => this.watched("restart", "Restarting the mods",
-    () => this.link && this.status?.session.running ? this.reloadOverLink() : this.withAdb((dev) => reloadSession(dev, this.session()))));
+    () => this.link && this.status?.session.running ? this.reloadOverLink()
+      : this.withAdb(async (dev) => { await this.startAfterYes(dev); return reloadSession(dev, this.session()); })));
 
   stop = () => this.guard("Stopping", () => this.withAdb(async (dev) => {
     const r = await tgd(dev, "stop");
@@ -946,6 +965,7 @@ class App {
 
   switchUsb = () => this.guard("Switching USB", async () => {
     await this.withAdb(async (dev) => {
+      await this.startAfterYes(dev);
       const d = await enterUsbMode(dev, { ...this.session(), reconnect: this.usbReconnect(), release: this.usbRelease() });
       if (d !== dev) this.adopt(d as WebAdbDevice);
     });
@@ -977,6 +997,7 @@ class App {
       if (this.error) throw new Error(this.error);
     }
     await this.withAdb(async (dev) => {
+      if (on) await this.startAfterYes(dev);
       await setBootStart(dev, on);
       this.status = await new AdbGoggles(dev).status();
     });
@@ -998,6 +1019,7 @@ class App {
   /** Start the mods (they are stopped: no link). */
   start = () => this.guard("Starting", () => this.watched("restart", "Starting the mods",
     () => this.withAdb(async (dev) => {
+      await this.startAfterYes(dev);
       let d: Device = dev;
       if (this.usbStock) {
         d = await maybeEnterUsbMode(dev, { ...this.session(), reconnect: this.usbReconnect(), release: this.usbRelease() });
@@ -1007,12 +1029,14 @@ class App {
     })));
 
   safeMode = (on: boolean) => this.guard(on ? "Pausing mods" : "Resuming mods", () => this.withAdb(async (dev) => {
+    if (!on) await this.startAfterYes(dev);
     await setSafeMode(dev, on);
     if (!on) await this.watched("restart", "Starting the mods", () => startSession(dev, this.session()));
     else this.status = await new AdbGoggles(dev).status();
   }));
 
   remove = (purge: boolean) => this.guard("Uninstalling", () => this.withAdb(async (dev) => {
+    if (!(await this.permissiveAfterYes(dev, "uninstall"))) return;
     await uninstall(dev, purge, this.log);
     this.status = await new AdbGoggles(dev).status();
     this.screen = "install";

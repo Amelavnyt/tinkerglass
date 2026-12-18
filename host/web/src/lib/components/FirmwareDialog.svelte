@@ -18,13 +18,15 @@
       <p><strong>The safe choice:</strong> update the goggles to {q.fw.latest} with DJI Fly, then come back.</p>
       {#if q.when === "connect"}
         <p class="small muted">Continuing only turns on the goggles' developer access over USB; nothing else changes until you install.</p>
+      {:else if q.when === "uninstall"}
+        <p class="small muted">Removing tinkerglass needs the same change to the running system as installing it (SELinux, until the goggles restart); it is made only at a known place in memory, which this firmware may have moved.</p>
       {:else}
         <p class="small muted">If the mods misbehave, switching the goggles off and on again brings back their normal menu.</p>
       {/if}
     </div>
     <div class="row">
       <button class="primary" onclick={() => app.answerFirmware(false)}>Stop here</button>
-      <button class="danger" onclick={() => app.answerFirmware(true)}>{q.when === "connect" ? "Continue anyway" : "Install anyway"}</button>
+      <button class="danger" onclick={() => app.answerFirmware(true)}>{q.when === "connect" ? "Continue anyway" : q.when === "uninstall" ? "Uninstall anyway" : q.when === "start" ? "Start anyway" : "Install anyway"}</button>
     </div>
   </div>
 </div>
