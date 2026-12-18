@@ -29,8 +29,38 @@ export interface PanelClient {
     recv(): Promise<Uint8Array>;
     close(): Promise<void>;
   };
+  /** Screen capture run by the app page (browsers refuse it in the panel's sandbox): the user
+   *  picks a screen, window or tab; frames are scaled to fit width×height (black bars, aspect
+   *  kept; a source of exactly that size is not scaled) and encoded with the first of
+   *  `encoders` that starts. Call `start` straight from a click: the share picker needs it. */
+  capture: {
+    start(options: CaptureOptions): Promise<CaptureStarted>;
+    /** The next encoded chunk (Annex-B); frames are encoded only once reading has begun. Rejects when the capture ends. */
+    read(): Promise<{ key: boolean; bytes: Uint8Array }>;
+    /** Encode the next frame as a keyframe (the last one again if the screen is still). */
+    key(): Promise<void>;
+    /** Counters since the previous call. */
+    stats(): Promise<CaptureStats>;
+    stop(): Promise<void>;
+  };
   close(): void;
 }
+
+export interface CaptureEncoder {
+  codec: string;              // avc1.* or hvc1.*
+  bitrate: number;
+  framerate: number;          // rate-control hint
+  bitrateMode: "constant" | "variable";
+  hardwareAcceleration: "prefer-hardware" | "prefer-software" | "no-preference";
+}
+export interface CaptureOptions {
+  surface: "monitor" | "window" | "browser";   // what the picker offers first
+  width: number; height: number; fps: number;
+  gop: number;                // frames between periodic keyframes
+  encoders: CaptureEncoder[];
+}
+export interface CaptureStarted { encoder: number; failures: string[]; codec: string; width: number; height: number }
+export interface CaptureStats { captureFps: number; trackFps: number | null; source: string; encDropped: number; encodeP50: number }
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -165,6 +195,36 @@ export function connectPanel(): Promise<PanelClient> {
           send: (data) => sendBytes("video.send", data),
           recv: () => bytes("video.recv"),
           close: () => done("video.close"),
+        },
+        capture: {
+          start: async (options) => {
+            const value = await request("capture.start", { ...options, encoders: options.encoders.map((e) => ({ ...e })) })
+              .catch((e: unknown) => {
+                if (e instanceof Error && e.message === "unknown panel operation")
+                  throw new Error("this version of the tinkerglass app can't share the screen with a panel; update the app");
+                throw e;
+              });
+            if (!record(value) || typeof value.encoder !== "number" || !Array.isArray(value.failures) ||
+                typeof value.codec !== "string" || typeof value.width !== "number" || typeof value.height !== "number")
+              throw new Error("invalid capture response");
+            return { encoder: value.encoder, failures: value.failures.map(String), codec: value.codec, width: value.width, height: value.height };
+          },
+          read: async () => {
+            const value = await request("capture.read");
+            if (!record(value) || typeof value.key !== "boolean" || !(value.bytes instanceof Uint8Array))
+              throw new Error("invalid capture chunk");
+            return { key: value.key, bytes: value.bytes };
+          },
+          key: () => done("capture.key"),
+          stats: async () => {
+            const v = await request("capture.stats");
+            if (!record(v) || typeof v.captureFps !== "number" || typeof v.source !== "string" ||
+                typeof v.encDropped !== "number" || typeof v.encodeP50 !== "number" ||
+                (v.trackFps !== null && typeof v.trackFps !== "number"))
+              throw new Error("invalid capture stats");
+            return { captureFps: v.captureFps, trackFps: v.trackFps, source: v.source, encDropped: v.encDropped, encodeP50: v.encodeP50 };
+          },
+          stop: () => done("capture.stop"),
         },
         close,
       });

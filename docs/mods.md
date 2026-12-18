@@ -219,7 +219,8 @@ Build and pack a standalone panel with:
 
 The client exposes `manifest`, `asset(path)`, `status()`, `getConfig()`,
 `setConfig(values)`, `readData(slot)`, `writeData(slot, bytes)`, `removeData(slot)`, `readFile(path)`,
-`restart()`, `requestRestart()`, `launch(menuIndex, args)` and `video.open/send/recv/close`. All operations are
+`restart()`, `requestRestart()`, `launch(menuIndex, args)`, `video.open/send/recv/close` and
+`capture.start/read/key/stats/stop` (SDK 1.5.0). All operations are
 asynchronous. `asset` reads panel files and indexed `assets/` files from the installed mod.
 Builds flatten source asset globs, so use `assets/<basename>` for installed assets;
 `restart()` and `requestRestart()` ask the host to confirm before reloading the goggles' UI;
@@ -254,10 +255,13 @@ is scoped to the installed manifest. For a local checkout only the rebuilt `inde
 available through `asset()`; other panel assets require an installed panel. The install bundle
 rebuilds separately before it can be previewed.
 Installed panels run in an opaque-origin iframe without direct WebUSB access, but **can
-access the network** and use every panel operation. All panels can request screen capture;
-the browser asks for consent. Only open panels from publishers you trust.
-Firefox does not permit screen capture from this opaque-origin iframe; PC Display capture
-therefore requires a supported browser.
+access the network** and use every panel operation. Only open panels from publishers you trust.
+Browsers refuse `getDisplayMedia` in that iframe (Chromium: "Invalid security origin"), so screen
+capture goes through `capture`: the app page opens the browser's share picker (call
+`capture.start` straight from a click), scales each frame to fit the requested size with black
+bars (a source of exactly that size is not scaled), encodes it with the first of the panel's
+WebCodecs configurations that starts, and hands the panel Annex-B chunks. The browser asks for
+consent each time; one panel captures at a time.
 
 Mods with generated nanopb code can declare it in `build.protos`:
 

@@ -4,9 +4,9 @@
 
 #define TG_NAME "tinkerglass"
 #define TG_SDK_MAJOR 1
-#define TG_SDK_MINOR 4
+#define TG_SDK_MINOR 5
 #define TG_SDK_PATCH 0
-#define TG_SDK_VERSION "1.4.0"
+#define TG_SDK_VERSION "1.5.0"
 #define TG_INDEX_FORMAT 1
 
 #define TG_PATH_VENDOR_MOUNT "/vendor"
